@@ -103,7 +103,7 @@ impl App {
     // ---------- windows over the page ----------
     pub fn next_id(&mut self) -> u32 { self.ids += 1; self.ids }
     fn pop(&mut self, what: Pop) { let id = self.next_id(); self.popup = Some(Popup { what, from: self.from, scroll: 0., most: Default::default(), pick: None, id }); }
-    fn menu(&mut self, items: Vec<Item>) { self.pop(Pop::Menu(items)); }
+    pub fn menu(&mut self, items: Vec<Item>) { self.pop(Pop::Menu(items)); }
     pub fn toast(&mut self, text: impl Into<String>, act: Option<(String, Act)>) {
         let id = self.next_id();
         self.toast = Some(Toast { text: text.into(), act, id });
@@ -148,6 +148,7 @@ impl App {
             Job::Open => for f in got { self.open_path(&f); },
             Job::Folder => self.ask_dir(first),
             Job::File(i, _, close) => self.write_file(i, &first, close),
+            Job::Color if self.board.is_some() => self.board_act(Act::SkColor(first)),
             Job::Color => self.set_note(&[("paper", first.into())]),
         }
         self.redraw();
@@ -365,8 +366,8 @@ impl App {
         let (Some((from, _, _)), Some(i)) = (&self.slash, self.active) else { return vec![] };
         let d = &self.tabs[i].doc;
         let q = String::from_utf16_lossy(d.paras[from.p].text.get(from.i + 1..d.caret.i.max(from.i + 1)).unwrap_or(&[])).to_lowercase();
-        const ALL: [(&str, &str, &str); 13] = [("blkText", "text_font", "text paragraph نص"), ("blkH1", "text_font_size", "h1 heading title عنوان"), ("blkH2", "text_font_size", "h2 heading عنوان"), ("blkH3", "text_font_size", "h3 heading عنوان"), ("checklist", "task_list_ltr", "todo check task checklist مهام"), ("bullets", "text_bullet_list_ltr", "bullet list ul قائمة"), ("numbers", "text_number_list_ltr", "number ordered ol قائمة مرقمة"), ("blkTable", "table", "table grid جدول"), ("blkQuote", "text_quote", "quote اقتباس"), ("blkCallout", "lightbulb", "callout note tip ملاحظة تنبيه"), ("blkDivider", "line_horizontal_1", "divider line hr separator فاصل خط"), ("blkCode", "code", "code كود"), ("insertImage", "image", "image photo picture صورة")];
-        let act = |k: &str| match k { "blkText" => Act::Kind(Kind::Text), "blkH1" => Act::Kind(Kind::H1), "blkH2" => Act::Kind(Kind::H2), "blkH3" => Act::Kind(Kind::H3), "checklist" => Act::List(Kind::Check(false)), "bullets" => Act::List(Kind::Bullet), "numbers" => Act::List(Kind::Number), "blkTable" => Act::NewTable, "blkQuote" => Act::Kind(Kind::Quote), "blkCallout" => Act::Callout, "blkDivider" => Act::Rule, "blkCode" => Act::Kind(Kind::Pre), _ => Act::Images };
+        const ALL: [(&str, &str, &str); 14] = [("blkText", "text_font", "text paragraph نص"), ("blkH1", "text_font_size", "h1 heading title عنوان"), ("blkH2", "text_font_size", "h2 heading عنوان"), ("blkH3", "text_font_size", "h3 heading عنوان"), ("checklist", "task_list_ltr", "todo check task checklist مهام"), ("bullets", "text_bullet_list_ltr", "bullet list ul قائمة"), ("numbers", "text_number_list_ltr", "number ordered ol قائمة مرقمة"), ("blkTable", "table", "table grid جدول"), ("blkQuote", "text_quote", "quote اقتباس"), ("blkCallout", "lightbulb", "callout note tip ملاحظة تنبيه"), ("blkDivider", "line_horizontal_1", "divider line hr separator فاصل خط"), ("blkCode", "code", "code كود"), ("insertImage", "image", "image photo picture صورة"), ("sketch", "inking_tool", "sketch draw drawing رسم")];
+        let act = |k: &str| match k { "blkText" => Act::Kind(Kind::Text), "blkH1" => Act::Kind(Kind::H1), "blkH2" => Act::Kind(Kind::H2), "blkH3" => Act::Kind(Kind::H3), "checklist" => Act::List(Kind::Check(false)), "bullets" => Act::List(Kind::Bullet), "numbers" => Act::List(Kind::Number), "blkTable" => Act::NewTable, "blkQuote" => Act::Kind(Kind::Quote), "blkCallout" => Act::Callout, "blkDivider" => Act::Rule, "blkCode" => Act::Kind(Kind::Pre), "sketch" => Act::Sketch, _ => Act::Images };
         ALL.into_iter().filter(|(k, _, words)| q.is_empty() || t(k, self.ar).to_lowercase().contains(&q) || words.contains(&q)).map(|(k, icon, _)| (t(k, self.ar), icon, act(k))).collect()
     }
     /// Follows what is typed after "/".
@@ -401,7 +402,7 @@ impl App {
         true
     }
     pub fn typed(&mut self, text: &str) {
-        if self.popup.is_some() || self.dialog.is_some() && self.focus != Focus::Dialog { return }
+        if self.board.is_some() || self.popup.is_some() || self.dialog.is_some() && self.focus != Focus::Dialog { return }
         if let Some(f) = self.in_field() { f.insert(text); return self.field_changed() }
         if self.active.is_none() { return }
         if self.is_file() { return self.edit(|d| d.type_in(text)) }
@@ -418,9 +419,13 @@ impl App {
         let note = self.active.map(|i| self.open_id_of(i));
         let file = self.is_file();
         // a text file has no looks
-        if file && matches!(act, Act::Mark(_) | Act::Ink(_) | Act::Marker(_) | Act::Kind(_) | Act::List(_) | Act::Table(_) | Act::NewTable | Act::Rule | Act::Callout | Act::Images | Act::Paper | Act::Palette(_) | Act::HeadingMenu) { return }
+        if file && matches!(act, Act::Mark(_) | Act::Ink(_) | Act::Marker(_) | Act::Kind(_) | Act::List(_) | Act::Table(_) | Act::NewTable | Act::Rule | Act::Callout | Act::Images | Act::Sketch | Act::Paper | Act::Palette(_) | Act::HeadingMenu) { return }
         match act {
             Act::Settings => self.show_settings(),
+            Act::Sketch => { self.set_focus(Focus::Body); self.open_board(None) }
+            Act::EditSketch(p) => self.open_board(Some(p)),
+            Act::SkOwn => self.job(Job::Color),
+            Act::SkTool(_) | Act::SkColor(_) | Act::SkUndo(_) | Act::SkClear | Act::SkBack(_) | Act::SkPapers | Act::SkCancel | Act::SkInsert => self.board_act(act),
             Act::Choose(k) => { let m = self.choose_menu(k); self.menu(m); self.show_checked(); }
             Act::Set(k, v) => self.setting(k, v),
             Act::PickDir => self.job(Job::Folder),

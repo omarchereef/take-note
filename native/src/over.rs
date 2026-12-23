@@ -69,7 +69,7 @@ impl App {
         if !icon.is_empty() { g.icon(icon, self.at(q, x, (q.h - 16.) / 2., 16., 16.), ink); x += 24.; }
         g.text(label, Face::Ui, size, 400, ink, self.at(q, x, 0., w + 1., q.h), self.start());
     }
-    fn tool(&self, q: R, icon: &'static str, on: bool, act: Act) {
+    pub fn tool(&self, q: R, icon: &'static str, on: bool, act: Act) {
         let hot = self.hot(q, act);
         if on { self.g.fill_round(q, 4., self.c.accent_soft); } else if hot { self.g.fill_round(q, 4., self.c.hover); }
         self.g.icon(icon, r(q.x + (q.w - 16.) / 2., q.y + (q.h - 16.) / 2., 16., 16.), if on { self.c.accent } else { self.c.text });
@@ -130,6 +130,7 @@ impl App {
             self.g.fill(all, rgba(0, 0.3));
             if d.support { self.paint_support(w, h) } else { self.paint_dialog(d, w, h) }
         }
+        self.paint_board(w, h);
         if let Some(p) = &self.popup {
             self.covers.borrow_mut().push(all);
             self.hot(all, Act::Dismiss);
@@ -262,7 +263,7 @@ impl App {
         self.clip.set(old);
         self.g.unclip();
     }
-    fn swatch(&self, b: R, color: &str, act: Act) {
+    pub fn swatch(&self, b: R, color: &str, act: Act) {
         let g = &self.g;
         let hot = self.hot(b, act);
         let (x, y, k) = (b.x + b.w / 2., b.y + b.h / 2., b.w / 2.);
@@ -427,7 +428,8 @@ impl App {
         let l = o.lines[p].area;
         let top = v.y + l.y - o.scroll;
         if top > v.y + v.h || top + l.h < v.y { return }
-        let w = 4. * 46. + 3. * 2. + 34. + 10.;
+        let drawing = matches!(d.paras[p].kind, Kind::Image(n) if d.images[n as usize].tag.contains("data-sketch"));
+        let w = 4. * 46. + 3. * 2. + 34. + 10. + if drawing { 34. } else { 0. };
         let q = r((l.x + l.w / 2. - w / 2.).min(v.w - w - 8.).max(8.), (top - 46.).max(v.y + 4.), w, 38.);
         self.sheet(q, 8., false);
         for (i, (s, k)) in [("S", 25.), ("M", 50.), ("L", 75.), ("100%", 100.)].into_iter().enumerate() {
@@ -435,7 +437,8 @@ impl App {
             if self.hot(b, Act::ImageSize(k)) { self.g.fill_round(b, 4., self.c.hover); }
             self.g.text(s, Face::Ui, 12.5, 400, self.c.text, b, Align::Center);
         }
-        self.tool(r(q.x + 5. + 192., q.y + 5., 32., 28.), "delete", false, Act::ImageDelete);
+        if drawing { self.tool(r(q.x + 5. + 192., q.y + 5., 32., 28.), "inking_tool", false, Act::EditSketch(p)); }
+        self.tool(r(q.x + q.w - 37., q.y + 5., 32., 28.), "delete", false, Act::ImageDelete);
     }
     fn paint_slash(&self, v: R) {
         let (Some(s), Some(o)) = (&self.slash, self.active.map(|i| &self.tabs[i])) else { return };

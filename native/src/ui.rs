@@ -11,6 +11,7 @@ use crate::{
     motion::{Glide, Motion},
     note::Open,
     over::{Dialog, Finding, From, Pop, Popup, Spot, Target, Toast},
+    sketch::Tool,
     store::Store,
 };
 use serde_json::Value;
@@ -50,13 +51,14 @@ pub enum Act {
     BulkDelete, DropBoth(Vec<String>, Vec<String>), AskDropFolders(Vec<String>), DropFolders(Vec<String>), AskFolder(String), MakeFolder(String), AskFolderName(String), RenameFolder(String), AskGroup, MakeGroup, AskGroupFor(Vec<String>), GroupNew(Vec<String>), SetGroup(Vec<String>, String),
     AskGroupName(String), RenameGroup(String), AskDropGroup(String), DropGroup(String), SetIcon(Target, &'static str), SetCover(Target, String), OwnCover(Target), CoverMove, CoverDrag, CoverSave, CoverCancel, Sort(&'static str), Flip(&'static str), Select(String), Unselect, Reveal(String), RevealFolder(String),
     Settings, Choose(&'static str), Set(&'static str, Value), PickDir, UseDir(String, bool), Update, NewText, NewTab, OpenFile, SaveFile(usize, bool, bool), Forget(usize), RevealFile(String),
+    Sketch, EditSketch(usize), SkTool(Tool), SkColor(String), SkOwn, SkSize, SkDraw, SkUndo(bool), SkClear, SkBack(u8), SkPapers, SkCancel, SkInsert,
     Save, SaveTnote(String, String), SaveTxt,
     // the text
     Undo(bool), All, Cut, Copy, Paste(bool), Date, Dir(Option<bool>), Mark(Mark), Ink(&'static str), Marker(&'static str), Kind(Kind), List(Kind), Table(Op), NewTable, Rule, Callout, Images, ImageSize(f32), ImageDelete, Slash(usize), Font(String), Weight(u16), Size(u16), SetPaper(&'static str), SetPattern(&'static str), OwnPaper, Zoom(i8),
     Find(bool), FindGo(bool), FindMore, FindClose, ReplaceOne, ReplaceAll,
 }
 /// What the pressed mouse moves.
-enum Drag { None, Thumb(f32, f32), Text, Field(Focus), Cover((f32, f32)), Tab }
+enum Drag { None, Thumb(f32, f32), Text, Field(Focus), Cover((f32, f32)), Tab, Draw, Size }
 
 pub struct App {
     pub g: Gfx, pub store: Store, pub settings: Value, pub notes: Vec<Value>, pub trash: Vec<Value>, pub folders: Vec<String>, pub folder_meta: Value, pub groups: Vec<Value>,
@@ -71,7 +73,7 @@ pub struct App {
     // fields and what is chosen
     pub focus: Focus, pub search: Field, pub spots: RefCell<Vec<Spot>>, pub sel: Vec<String>, pub last_sel: Option<String>, pub bulk_id: u32, pub ink: &'static str, pub marker: &'static str, pub moving_cover: Option<String>,
     // the settings page, the tab under it, where the library stood; what the session file holds; the turn of the folder watcher
-    pub in_settings: bool, pub back: Option<usize>, pub lib_scroll: f32, pub session: Value, pub watcher: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub board: Option<crate::board::Board>, pub in_settings: bool, pub back: Option<usize>, pub lib_scroll: f32, pub session: Value, pub watcher: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub caret_on: bool, high: u16, painted: bool,
     pub motion: Motion, glide: Option<Glide>,
     /// the part of the window that scrolls, whether something moves in it, whether it is painted alone, and whether the rest is out of date
@@ -88,7 +90,7 @@ impl App {
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), drag: Drag::None, pressed: None, clicks: (0, 0, (0., 0.)), combo: None, carried: None,
             popup: None, dialog: None, toast: None, tip: None, finding: None, last_find: Field::default(), slash: None, covers: RefCell::default(), from: From::Point(0., 0.), ids: 0, answer: String::new(), job: None,
-            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
+            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
             motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
@@ -100,7 +102,7 @@ impl App {
     }
     pub fn redraw(&self) { self.stale.set(true); self.redraw_page(); }
     /// Paints again only what scrolls.
-    fn redraw_page(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
+    pub fn redraw_page(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
 
     // ---------- helpers for drawing ----------
     /// A box placed from the start side of `a`: the left in English, the right in Arabic.
@@ -168,6 +170,13 @@ impl App {
     fn paint(&mut self) {
         let fresh = self.g.fresh();
         if self.g.begin().is_err() { return }
+        // while one draws, nothing but the sheet changes
+        if self.board.is_some() && !fresh && !self.stale.get() && self.popup.is_none() {
+            self.hits.borrow_mut().retain(|k| k.1 != Act::SkDraw);
+            self.paint_sheet();
+            if !self.g.end() { self.lost(); self.redraw(); }
+            return;
+        }
         self.motion.busy.set(false); self.page_busy.set(false);
         if let Some(mut m) = self.glide.take() {
             let next = m.step(self.scroll_now());
@@ -185,11 +194,11 @@ impl App {
         }
         let (w, h) = self.g.size();
         // what lies over the page needs all of it painted again
-        let over = !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some();
+        let over = !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some();
         let alone = !self.stale.replace(false) && !fresh && !over;
         // the mouse is not over the page where something else is
         let mouse = self.mouse.get();
-        if self.popup.is_some() || self.dialog.is_some() || self.covers.borrow().iter().any(|q| q.has(mouse)) { self.mouse.set((-1., -1.)); }
+        if self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.covers.borrow().iter().any(|q| q.has(mouse)) { self.mouse.set((-1., -1.)); }
         self.alone.set(alone);
         let page = self.page.get();
         if alone { self.hits.borrow_mut().retain(|k| !page.holds(k.0)); self.g.fill(page, self.c.layer); }
@@ -340,7 +349,7 @@ impl App {
                         let set = match kind {
                             4 => vec![("text_font_size", false, Act::HeadingMenu), ("text_bullet_list_ltr", p.kind == Kind::Bullet, Act::List(Kind::Bullet)), ("text_number_list_ltr", p.kind == Kind::Number, Act::List(Kind::Number)), ("task_list_ltr", matches!(p.kind, Kind::Check(_)), Act::List(Kind::Check(false)))],
                             5 => vec![("text_paragraph_direction", o.dir().is_none(), Act::Dir(None)), ("text_paragraph_direction_left", o.dir() == Some(true), Act::Dir(Some(true))), ("text_paragraph_direction_right", o.dir() == Some(false), Act::Dir(Some(false)))],
-                            _ => vec![("image", false, Act::Images), ("inking_tool", false, Act::Inert("sketch")), ("paint_brush", false, Act::Paper)],
+                            _ => vec![("image", false, Act::Images), ("inking_tool", false, Act::Sketch), ("paint_brush", false, Act::Paper)],
                         };
                         for (i, (k, on, act)) in set.into_iter().enumerate() { button(x + i as f32 * 34., y, k, on, act); }
                     }
@@ -512,6 +521,8 @@ impl App {
                     self.drag = Drag::Field(who);
                 }
                 Act::CoverDrag => self.drag = Drag::Cover(p),
+                Act::SkDraw => { self.drag = Drag::Draw; self.draw(p, 0); }
+                Act::SkSize => { self.drag = Drag::Size; self.board_size(p.0); }
                 Act::Dismiss => { self.close_popup(); self.redraw(); }
                 Act::Slash(_) => self.run(a),
                 Act::Held => {}
@@ -525,6 +536,7 @@ impl App {
         self.set_focus(Focus::Body);
         let d = &self.tabs[self.active.unwrap()].doc;
         let (a, b) = match self.clicks.0 { 2 => d.word(to), 3 => (Pos { p: to.p, i: 0 }, Pos { p: to.p, i: d.len(to.p) }), _ => (to, to) };
+        if let (2, Kind::Image(n)) = (self.clicks.0, d.paras[to.p].kind) { if d.images[n as usize].tag.contains("data-sketch") { return self.open_board(Some(to.p)) } }
         if self.clicks.0 > 1 { self.go(a, false); self.go(b, true); } else { self.go(to, shift); }
         self.drag = Drag::Text;
     }
@@ -537,6 +549,8 @@ impl App {
             }
             Drag::Text => { if let Some(to) = self.text_under(p) { if to != self.tabs[self.active.unwrap()].doc.caret { self.go(to, true); } } return }
             Drag::Field(who) => { let to = self.field_under(who, p); if let Some(f) = self.field(who) { f.go(to, true); } return self.redraw() }
+            Drag::Draw => return self.draw(p, 1),
+            Drag::Size => return self.board_size(p.0),
             Drag::Cover(from) => { self.drag = Drag::Cover(p); return self.drag_cover(p.0 - from.0, p.1 - from.1) }
             Drag::Tab => {
                 // the tab goes along with the mouse
@@ -588,6 +602,7 @@ impl App {
             }
             return self.redraw();
         }
+        if matches!(drag, Drag::Draw) { return self.draw(p, 2) }
         if matches!(drag, Drag::Thumb(..) | Drag::Tab) { return self.redraw() }
         let (Some((q, a, _)), Some((_, b))) = (pressed, self.under(p)) else { return };
         if a == b { self.press(q, a); }
@@ -609,7 +624,7 @@ impl App {
     fn right(&mut self, p: (f32, f32)) {
         self.mouse.set(p);
         self.hide_tip();
-        if self.dialog.is_some() { return }
+        if self.dialog.is_some() || self.board.is_some() { return }
         if self.popup.is_some() { self.close_popup(); self.redraw(); return }
         self.from = From::Point(p.0, p.1);
         let hit = self.under(p).map(|h| h.1);
@@ -628,7 +643,7 @@ impl App {
     }
     fn cursor(&self) -> PCWSTR {
         let p = self.mouse.get();
-        match self.under(p) { Some((_, Act::Focus(_))) => IDC_IBEAM, Some((_, Act::CoverDrag)) => IDC_SIZEALL, None if self.active.is_some() && self.view().has(p) => IDC_IBEAM, _ => IDC_ARROW }
+        match self.under(p) { Some((_, Act::Focus(_))) => IDC_IBEAM, Some((_, Act::CoverDrag)) => IDC_SIZEALL, Some((_, Act::SkDraw)) => IDC_CROSS, None if self.active.is_some() && self.view().has(p) => IDC_IBEAM, _ => IDC_ARROW }
     }
 
     // ---------- typing ----------
@@ -743,6 +758,9 @@ impl App {
         self.combo = if vk == VK_SHIFT && ctrl { Some(code == 0x36) } else if vk == VK_CONTROL { self.combo } else { None };
         self.hide_tip();
         if self.popup.is_some() { return self.popup_key(vk) }
+        if self.board.is_some() {
+            return match vk { VK_ESCAPE => self.run(Act::SkCancel), VK_Z if ctrl => self.run(Act::SkUndo(shift)), VK_Y if ctrl => self.run(Act::SkUndo(true)), _ => {} };
+        }
         if self.dialog.is_some() {
             if vk == VK_ESCAPE { self.answer(None); return self.redraw() }
             if self.focus != Focus::Dialog { if vk == VK_RETURN { let i = self.dialog.as_ref().and_then(|d| d.buttons.iter().position(|b| b.2)); self.answer(i); self.redraw(); } return }
@@ -818,7 +836,7 @@ fn tip_of(a: &Act) -> Option<&'static str> {
     Some(match a {
         Act::Mark(Mark::Bold) => "bold", Act::Mark(Mark::Italic) => "italic", Act::Mark(Mark::Underline) => "underline", Act::Mark(Mark::Strike) => "strike", Act::Palette(false) => "textColor", Act::Palette(true) => "highlight",
         Act::HeadingMenu => "heading", Act::List(Kind::Bullet) => "bullets", Act::List(Kind::Number) => "numbers", Act::List(_) => "checklist", Act::Dir(None) => "dirAuto", Act::Dir(Some(true)) => "dirRtl", Act::Dir(_) => "dirLtr",
-        Act::Images => "insertImage", Act::Inert("sketch") => "sketch", Act::Paper => "paperStyle", Act::Find(_) => "find", Act::Pin(_, on) => if *on { "pin" } else { "unpin" }, Act::Support => "supportTitle", Act::Settings => "settings", Act::New => "newNoteTip",
+        Act::Images => "insertImage", Act::Sketch => "sketch", Act::SkTool(Tool::Pen) => "pen", Act::SkTool(Tool::Marker) => "marker", Act::SkTool(_) => "eraser", Act::SkUndo(false) => "undo", Act::SkUndo(_) => "redo", Act::SkClear => "clear", Act::EditSketch(_) => "sketch", Act::Paper => "paperStyle", Act::Find(_) => "find", Act::Pin(_, on) => if *on { "pin" } else { "unpin" }, Act::Support => "supportTitle", Act::Settings => "settings", Act::New => "newNoteTip",
         Act::FontMenu => "font", Act::WeightMenu => "weight", Act::SizeMenu => "size", Act::SortMenu => "sort", Act::View("grid") => "gridView", Act::View(_) => "listView", Act::AskGroup => "newGroup", Act::AskFolder(_) => "newFolder", Act::FindMore => "replace", Act::Unselect => "clearSelection", Act::ImageDelete => "delete",
         _ => return None,
     })
@@ -905,7 +923,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_PAINT => { let mut ps = PAINTSTRUCT::default(); BeginPaint(h, &mut ps); with(|a| a.paint()); let _ = EndPaint(h, &ps); }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_SIZE => { with(|a| { a.g.resize(lp.0 as u32 & 0xffff, lp.0 as u32 >> 16); a.redraw() }); }
+            WM_SIZE => { with(|a| { a.g.resize(lp.0 as u32 & 0xffff, lp.0 as u32 >> 16); a.fit_board(); a.redraw() }); }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
                 with(|a| a.lost());
@@ -915,7 +933,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_MOUSEWHEEL => { with(|a| {
                 let n = (wp.0 >> 16) as i16 as f32 / 120.;
                 if let Some(p) = &mut a.popup { p.scroll = (p.scroll - n * 96.).clamp(0., p.most.get().max(0.)); return a.redraw() }
-                if a.dialog.is_some() { return }
+                if a.dialog.is_some() || a.board.is_some() { return }
                 a.slash = None;
                 if wp.0 & 8 != 0 && a.active.is_some() { a.run(Act::Zoom(if n > 0. { 1 } else { -1 })) } else if wp.0 & 4 != 0 && a.is_file() { let i = a.active.unwrap(); a.tabs[i].slide(n * -100.); a.redraw() } else { a.scroll_by(n * -100.) }
             }); }
@@ -966,7 +984,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_TIMER if wp.0 == SAVE => { with(|a| { a.save_all(); a.save_session(); }); }
             WM_TIMER if wp.0 == TOAST => { with(|a| { let _ = KillTimer(Some(h), TOAST); a.toast = None; a.redraw() }); }
             WM_TIMER if wp.0 == TIP => { with(|a| a.show_tip()); }
-            WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
+            WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; if a.board.is_some() { return } if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
             JOB => if let Some(job) = with(|a| a.job.take()).flatten() { let got = ask(h, &job); with(|a| a.job_done(job, got)); },
             // other programs may have changed the notes meanwhile
             WM_SETFOCUS => { with(|a| { a.blink(); if a.active.is_none() && a.painted { a.refresh(); } a.redraw() }); }

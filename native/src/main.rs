@@ -7,6 +7,7 @@ mod edit;
 mod field;
 mod words;
 mod clean;
+mod sketch;
 mod svg;
 #[path = "../../src-tauri/src/store.rs"]
 mod store;
@@ -15,6 +16,8 @@ mod files;
 mod platform { pub fn hide(_: &std::path::Path) {} }
 #[cfg(windows)]
 mod acts;
+#[cfg(windows)]
+mod board;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]

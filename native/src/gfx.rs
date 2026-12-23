@@ -46,6 +46,8 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
 const ICONS: &str = include_str!("../../renderer/icons.js");
 
 pub struct Gfx {
+    /// the picture of the drawing pad
+    pad: RefCell<Option<ID2D1Bitmap>>,
     pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
     screen: Option<ID2D1HwndRenderTarget>, t: RefCell<Option<ID2D1RenderTarget>>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
     system: IDWriteFontCollection, plex: Option<IDWriteFontCollection1>,
@@ -73,7 +75,7 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
+                pad: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
                 ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
@@ -115,7 +117,7 @@ impl Gfx {
         if !ok { self.reset(); }
         ok
     }
-    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); }
+    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); self.pad.take(); }
     pub fn resize(&mut self, w: u32, h: u32) { if let Some(s) = &self.screen { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } } }
     fn t(&self) -> ID2D1RenderTarget { self.t.borrow().clone().unwrap() }
     fn ink(&self, c: Color) -> &ID2D1SolidColorBrush { let b = self.brush.as_ref().unwrap(); unsafe { b.SetColor(&d2c(c)) }; b }
@@ -310,6 +312,33 @@ impl Gfx {
     fn open_picture(&self, file: &Path) -> Result<IWICBitmapFrameDecode> {
         unsafe { self.wic.CreateDecoderFromFilename(&HSTRING::from(file), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0) }
     }
+    /// The points of a picture at the size `w` x `h`: red, green, blue, opacity, multiplied by it.
+    pub fn points(&self, file: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+        unsafe {
+            let s = self.wic.CreateBitmapScaler().ok()?;
+            s.Initialize(&self.open_picture(file).ok()?, w, h, WICBitmapInterpolationModeFant).ok()?;
+            let c = self.wic.CreateFormatConverter().ok()?;
+            c.Initialize(&s, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom).ok()?;
+            let mut px = vec![0; (w * h * 4) as usize];
+            c.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+            Some(px)
+        }
+    }
+    /// Shows the drawing pad in `q`. `fresh`: the part that changed since the last time.
+    pub fn sheet(&self, px: &[u8], w: usize, h: usize, fresh: Option<(usize, usize, usize, usize)>, q: R) {
+        let mut pad = self.pad.borrow_mut();
+        let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+        unsafe {
+            if pad.as_ref().is_none_or(|b| { let s = b.GetPixelSize(); (s.width, s.height) != (size.width, size.height) }) {
+                let look = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
+                *pad = self.t().CreateBitmap(size, Some(px.as_ptr() as _), w as u32 * 4, &look).ok();
+            } else if let (Some(b), Some((x0, y0, x1, y1))) = (pad.as_ref(), fresh) {
+                let _ = b.CopyFromMemory(Some(&D2D_RECT_U { left: x0 as u32, top: y0 as u32, right: x1 as u32, bottom: y1 as u32 }), px[(y0 * w + x0) * 4..].as_ptr() as _, w as u32 * 4);
+            }
+            if let Some(b) = pad.as_ref() { self.put(b, q); }
+        }
+    }
+    pub fn forget_sheet(&self) { self.pad.take(); }
     pub fn picture_size(&self, file: &Path) -> Option<(f32, f32)> {
         let (mut w, mut h) = (0, 0);
         unsafe { self.open_picture(file).ok()?.GetSize(&mut w, &mut h).ok()?; }

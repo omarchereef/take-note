@@ -51,7 +51,7 @@ pub struct Gfx {
     metrics: RefCell<HashMap<Face, (f32, f32)>>,
     icons: RefCell<HashMap<&'static str, (ID2D1PathGeometry, f32)>>,
     /// covers and pictures at the size they are shown, dropped when unused for a while
-    art: RefCell<HashMap<String, (ID2D1Bitmap, u32)>>, frame: u32,
+    art: RefCell<HashMap<String, (ID2D1Bitmap, u32)>>, frame: u32, pub spent: f64,
     /// texts laid out for the last frames, by a hash of all that shapes them
     texts: RefCell<HashMap<u64, (IDWriteTextLayout, (f32, f32), u32)>>,
 }
@@ -70,7 +70,7 @@ impl Gfx {
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
                 hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
-                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
+                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, spent: 0., texts: Default::default(),
             })
         }
     }
@@ -88,7 +88,7 @@ impl Gfx {
                 let (mut q, dpi) = (RECT::default(), self.dpi() * 96.);
                 GetClientRect(self.hwnd, &mut q)?;
                 let s = self.d2d.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
+                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: if std::env::var("SOFT").is_ok() { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT }, dpiX: dpi, dpiY: dpi, ..Default::default() },
                     &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
@@ -102,7 +102,9 @@ impl Gfx {
     }
     /// False when the graphics device was lost: draw again.
     pub fn end(&mut self) -> bool {
+        let t0 = std::time::Instant::now();
         let ok = unsafe { self.t().EndDraw(None, None) }.is_ok();
+        self.spent += t0.elapsed().as_secs_f64();
         let f = self.frame;
         self.art.borrow_mut().retain(|_, a| a.1 + 40 > f);
         self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);

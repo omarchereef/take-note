@@ -143,9 +143,9 @@ impl App {
         let (w, h) = self.g.size();
         self.g.fill(r(0., 0., w, h), self.c.layer);
         self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - self.view_h.get()).max(0.)));
-        match self.active { Some(i) => self.paint_note(&self.tabs[i], v), None => self.paint_library(v) }
-        self.paint_title(w);
-        self.paint_commands(w);
+        match self.active { Some(i) => self.paint_note(&self.tabs[i], v), None => if std::env::var("EMPTY").is_err() { self.paint_library(v) } }
+        if std::env::var("PART").is_err() { self.paint_title(w);
+        self.paint_commands(w); }
         if v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         if !self.g.end() { self.lost(); return self.redraw(); }
         // one frame for each refresh of the screen, no more
@@ -597,9 +597,9 @@ pub fn run() -> Result<()> {
                 let cpu = || { let (mut c, mut e, mut k, mut u) = Default::default(); let _ = GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u); (k.dwLowDateTime as f64 + u.dwLowDateTime as f64) / 1e4 };
                 for (name, step) in [("still", 0.), ("scroll", 7.), ("scroll fast", 60.)] {
                     a.set_scroll(0.); a.paint(); a.paint();
-                    let (t, c) = (std::time::Instant::now(), cpu());
+                    a.g.spent = 0.; let (t, c) = (std::time::Instant::now(), cpu());
                     for i in 1..=100 { a.set_scroll(i as f32 * step); a.paint(); }
-                    println!("{name}: {:.2} ms a frame, {:.2} ms of CPU", t.elapsed().as_secs_f64() * 10., (cpu() - c) / 100.);
+                    println!("{name}: {:.2} ms a frame, {:.2} ms of CPU, {:.2} in EndDraw", t.elapsed().as_secs_f64() * 10., (cpu() - c) / 100., a.g.spent * 10.);
                 }
             });
             return Ok(());

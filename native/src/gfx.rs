@@ -89,7 +89,7 @@ impl Gfx {
                 GetClientRect(self.hwnd, &mut q)?;
                 let s = self.d2d.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_NONE },
+                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
                 self.t = RefCell::new(Some(s.cast()?));

@@ -15,7 +15,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT}},
-        System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT},
+        System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, Threading::{GetCurrentProcess, GetProcessTimes}},
         UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
@@ -148,7 +148,8 @@ impl App {
         self.paint_commands(w);
         if v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         if !self.g.end() { self.lost(); return self.redraw(); }
-        if self.motion.busy.get() { self.redraw(); }
+        // one frame for each refresh of the screen, no more
+        if self.motion.busy.get() { unsafe { let _ = DwmFlush(); } self.redraw(); }
         if !self.painted { self.painted = true; unsafe { let _ = SetWindowTextW(self.g.hwnd, w!("TakeNote - ready")); } }
     }
     fn lost(&mut self) { self.g.reset(); for o in &mut self.tabs { o.drop_layouts(); } }
@@ -590,6 +591,19 @@ pub fn run() -> Result<()> {
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         let _ = ShowWindow(h, SW_SHOWNORMAL);
         if let Some(y) = arg("--scroll").and_then(|y| y.parse().ok()) { with(|a| { a.paint(); a.scroll_to(y); }); }
+        // --paint-test: prints what a frame costs while the library scrolls
+        if args.iter().any(|a| a == "--paint-test") {
+            with(|a| {
+                let cpu = || { let (mut c, mut e, mut k, mut u) = Default::default(); let _ = GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u); (k.dwLowDateTime as f64 + u.dwLowDateTime as f64) / 1e4 };
+                for (name, step) in [("still", 0.), ("scroll", 7.), ("scroll fast", 60.)] {
+                    a.set_scroll(0.); a.paint(); a.paint();
+                    let (t, c) = (std::time::Instant::now(), cpu());
+                    for i in 1..=100 { a.set_scroll(i as f32 * step); a.paint(); }
+                    println!("{name}: {:.2} ms a frame, {:.2} ms of CPU", t.elapsed().as_secs_f64() * 10., (cpu() - c) / 100.);
+                }
+            });
+            return Ok(());
+        }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
     }

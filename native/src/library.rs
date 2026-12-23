@@ -1,5 +1,5 @@
 //! The library: sidebar, folders, note cards and rows.
-use crate::{gfx::{fade, mix, r, rgb, Align, Face, R}, look::{self, count_text, cover, t}, ui::{Act, App, Filter}};
+use crate::{gfx::{fade, mix, r, rgb, Align, Face, R}, look::{self, count_text, cover, t}, ui::{Act, App, Filter, Focus}};
 use serde_json::Value;
 
 pub fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
@@ -13,8 +13,9 @@ impl App {
             _ => Look { side: 240., pad: 28., min: 210., gap: 14., h1: 26., top: 20., bottom: 14., head_gap: 16. },
         }
     }
-    fn meta(&self, folder: &str, key: &str) -> &str { s(&self.folder_meta[folder], key) }
-    fn group_of(&self, folder: &str) -> &str { let g = self.meta(folder, "group"); if self.groups.iter().any(|x| s(x, "id") == g) { g } else { "" } }
+    pub fn side_w(&self) -> f32 { self.sizes().side }
+    pub fn meta(&self, folder: &str, key: &str) -> &str { s(&self.folder_meta[folder], key) }
+    pub fn group_of(&self, folder: &str) -> &str { let g = self.meta(folder, "group"); if self.groups.iter().any(|x| s(x, "id") == g) { g } else { "" } }
     fn count_in(&self, folder: &str) -> usize { self.notes.iter().filter(|n| s(n, "folder") == folder).count() }
     fn pinned(n: &Value) -> bool { n["pinned"] == true }
 
@@ -26,15 +27,37 @@ impl App {
             Filter::Group(g) => self.notes.iter().filter(|n| self.group_of(s(n, "folder")) == g).collect(),
             Filter::Trash => self.trash.iter().collect(),
         };
+        let q = self.search.str().trim().to_lowercase();
+        if !q.is_empty() { l.retain(|n| s(n, "title").to_lowercase().contains(&q) || s(n, "preview").to_lowercase().contains(&q)); }
         let time = |n: &Value, k: &str| n[k].as_f64().unwrap_or(0.);
         match s(&self.settings, "librarySort") {
-            "title" => l.sort_by_key(|n| s(n, "title").to_lowercase()),
+            "title" => l.sort_by_cached_key(|n| if s(n, "title").is_empty() { s(n, "preview") } else { s(n, "title") }.to_lowercase()),
             "created" => l.sort_by(|a, b| time(b, "created").total_cmp(&time(a, "created"))),
             _ => { let k = |n: &Value| if time(n, "trashedAt") > 0. { time(n, "trashedAt") } else { time(n, "updated") }; l.sort_by(|a, b| k(b).total_cmp(&k(a))) }
         }
         l
     }
 
+    /// What the list shows: "notes", "folders" or "both".
+    fn show(&self) -> &str {
+        if !self.search.str().trim().is_empty() { return "notes" }
+        let show = match &self.filter { Filter::All => s(&self.settings, "libraryShow"), Filter::Group(_) => "both", _ => "notes" };
+        if show.is_empty() || show == "folders" && self.folders.is_empty() && self.groups.is_empty() { "both" } else { show }
+    }
+    /// Everything that can be selected, in the order of the list: "n:" and a note, "f:" and a folder.
+    pub fn keys(&self) -> Vec<String> {
+        let show = self.show();
+        let mut out = vec![];
+        if show != "notes" {
+            let ids: Vec<&str> = if let Filter::Group(g) = &self.filter { vec![g] } else { self.groups.iter().map(|x| s(x, "id")).chain([""]).collect() };
+            for id in ids { out.extend(self.folders.iter().filter(|f| self.group_of(f) == id).map(|f| format!("f:{f}"))); }
+        }
+        if show != "folders" {
+            let (pins, rest): (Vec<&Value>, Vec<&Value>) = self.shown().into_iter().partition(|n| Self::pinned(n) && self.filter == Filter::All);
+            out.extend(pins.into_iter().chain(rest).map(|n| format!("n:{}", s(n, "id"))));
+        }
+        out
+    }
     pub fn paint_library(&self, area: R) {
         let z = self.sizes();
         let side = self.at(area, 0., 0., z.side, area.h);
@@ -56,6 +79,8 @@ impl App {
             let b = r(inner.x, inner.y + y, inner.w, 36.);
             let hot = self.hot(b, act.clone());
             if hot || active { g.fill_round(b, 6., c.hover); }
+            // a note is being carried over a folder
+            if hot && self.carried.is_some() && matches!(act, Act::Nav(Filter::Folder(_) | Filter::All)) { g.fill_round(b, 6., c.accent_soft); g.border(b, 6., 2., c.accent); }
             if active { g.fill_round(self.at(b, 0., 10., 3., 16.), 1.5, c.accent); }
             let mut x = if slim { (b.w - 16.) / 2. } else if indent { 30. } else { 10. };
             if let Some(open) = chevron.filter(|_| !slim) {
@@ -80,7 +105,7 @@ impl App {
             g.text(t("folders", ar), Face::Ui, 12., 600, c.text2, self.at(h, 10., 14., h.w - 80., 28.), self.start());
             for (i, name) in [(0, "apps"), (1, "folder_add")] {
                 let b = self.at(h, h.w - 68. + i as f32 * 30., 14., 28., 28.);
-                if self.hot(b, Act::Inert(name)) { g.fill_round(b, 4., c.hover); }
+                if self.hot(b, if i == 0 { Act::AskGroup } else { Act::AskFolder(String::new()) }) { g.fill_round(b, 4., c.hover); }
                 g.icon(name, b.inset(6.), c.text2);
             }
         }
@@ -157,12 +182,12 @@ impl App {
                 if k == 0 && i == 0 {
                     let sw = (w - line[1..].iter().map(|w| w + 8.).sum::<f32>()).min(if narrow { 1e4 } else { 320. });
                     let b = self.at(m, x, y, sw, 32.);
-                    self.hot(b, Act::Inert("search"));
                     g.fill_round(b, 4., c.layer2);
                     g.border(b, 4., 1., c.stroke);
-                    g.fill(r(b.x + 3., b.y + 31., b.w - 6., 1.), c.stroke_strong);
+                    let on = self.focus == Focus::Search;
+                    g.fill(r(b.x + 3., b.y + if on { 30. } else { 31. }, b.w - 6., if on { 2. } else { 1. }), if on { c.accent } else { c.stroke_strong });
                     g.icon("search", self.at(b, 11., 8., 16., 16.), c.text2);
-                    g.text(t("search", ar), Face::Ui, 14., 400, rgb(0x757575), self.at(b, 35., 0., sw - 46., 32.), self.start());
+                    self.paint_field(self.at(b, 35., 0., sw - 46., 32.), &self.search, Focus::Search, t("search", ar), (Face::Ui, 14., 400), c.text, rgb(0x757575));
                     x += sw + 8.;
                     continue;
                 }
@@ -174,7 +199,7 @@ impl App {
                         g.text(t(key, ar), Face::Ui, 12.5, 400, ink, b, Align::Center);
                         sx += show_w[j] + 2.;
                     } }
-                    1 => { let b = self.at(m, x, y, 32., 32.); let ink = toggle(b, false, Act::Inert("sort")); g.icon("arrow_sort", b.inset(8.), ink); }
+                    1 => { let b = self.at(m, x, y, 32., 32.); let ink = toggle(b, false, Act::SortMenu); g.icon("arrow_sort", b.inset(8.), ink); }
                     2 => for (j, (id, icon, on)) in [("grid", "grid", grid), ("list", "text_bullet_list_ltr", !grid)].into_iter().enumerate() {
                         let b = self.at(m, x + j as f32 * 34., y, 32., 32.);
                         let ink = toggle(b, on, Act::View(id));
@@ -182,7 +207,7 @@ impl App {
                     },
                     _ => {
                         let b = self.at(m, x, y, tw, 32.);
-                        g.fill_round(b, 4., if self.hot(b, Act::Inert("new")) && !self.dark { rgb(0x1a6fc2) } else { c.accent });
+                        g.fill_round(b, 4., if self.hot(b, Act::New) && !self.dark { rgb(0x1a6fc2) } else { c.accent });
                         g.icon("note_add", self.at(b, 15., 8., 16., 16.), c.accent_text);
                         g.text(t("new", ar), Face::Ui, 14., 400, c.accent_text, self.at(b, 39., 0., tw - 54., 32.), self.start());
                     }
@@ -229,9 +254,13 @@ impl App {
         let cols = (((w + z.gap) / (z.min + z.gap)) as usize).max(1);
         let cw = (w - z.gap * (cols - 1) as f32) / cols as f32;
         let all = self.filter == Filter::All;
-        let mut show = match &self.filter { Filter::All => s(&self.settings, "libraryShow"), Filter::Group(_) => "both", _ => "notes" };
-        if show == "folders" && self.folders.is_empty() && self.groups.is_empty() { show = "both"; }
+        let show = self.show();
         let mut folders_shown = 0;
+        if self.filter == Filter::Trash && !self.trash.is_empty() {
+            let k = t("emptyTrash", ar);
+            if draw { self.button(self.at(q, x0 + 2., y + 10., self.button_w(k, "delete_dismiss", true), 28.), k, "delete_dismiss", 2, Act::AskEmpty); }
+            y += 38.; margin = 10.;
+        }
         if show != "notes" {
             let mut parts: Vec<(Option<&Value>, &str)> = vec![];
             if let Filter::Group(id) = &self.filter { parts.push((None, id)); } else {
@@ -262,12 +291,28 @@ impl App {
             if draw {
                 let mid = q.x + q.w / 2.;
                 let trash = self.filter == Filter::Trash;
-                g.icon(if trash { "delete" } else { "note" }, r(mid - 28., q.y + 84., 56., 56.), [c.text2[0], c.text2[1], c.text2[2], 0.35]);
-                g.text(t(if trash { "trashEmpty" } else { "empty" }, ar), Face::Ui, 16.4, 600, c.text, r(q.x, q.y + 150., q.w, 24.), Align::Center);
+                let lost = !self.search.text.is_empty();
+                g.icon(if lost { "search" } else if trash { "delete" } else { "note" }, r(mid - 28., q.y + 84., 56., 56.), [c.text2[0], c.text2[1], c.text2[2], 0.35]);
+                g.text(t(if lost { "noResults" } else if trash { "trashEmpty" } else { "empty" }, ar), Face::Ui, 16.4, 600, c.text, r(q.x, q.y + 150., q.w, 24.), Align::Center);
+                if !lost && !trash { g.text(t("emptyText", ar), Face::Ui, 14., 400, c.text2, r(q.x, q.y + 184., q.w, 20.), Align::Center); }
             }
             return 260.;
         }
+        if show == "folders" && !list.is_empty() {
+            y += margin.max(16.);
+            if draw && self.visible(q.y + y, 50.) {
+                let b = self.at(q, x0, y, w, 50.);
+                g.fill_round(b, 8., c.accent_soft);
+                g.icon("info", self.at(b, 14., 17., 16., 16.), c.text);
+                let k = t("showBoth", ar);
+                let kw = self.button_w(k, "", true);
+                g.text(&look::with("notesHidden", ar, &list.len().to_string()), Face::Ui, 13., 400, c.text, self.at(b, 40., 0., w - 70. - kw, 50.), self.start());
+                self.button(self.at(b, w - 14. - kw, 11., kw, 28.), k, "", 0, Act::Show("both"));
+            }
+            y += 50.; margin = 16.;
+        }
         if show != "folders" {
+            let all = all && self.search.str().trim().is_empty();
             let (pins, rest): (Vec<&Value>, Vec<&Value>) = if all { list.into_iter().partition(|n| Self::pinned(n)) } else { (vec![], list) };
             let label = if !pins.is_empty() || folders_shown > 0 { t("notes", ar) } else { "" };
             for (icon, label, items) in [("pin", t("pinned", ar), pins), ("note", label, rest)] {
@@ -334,9 +379,18 @@ impl App {
         b
     }
     /// The box that selects a card, shown while the mouse is on it.
-    fn select_box(&self, b: R, k: f32) {
+    fn select_box(&self, b: R, k: f32, key: String) {
         let (g, c) = (&self.g, &self.c);
+        let on = self.sel.contains(&key);
+        let k = if self.sel.is_empty() { k } else { 1. };
         if k <= 0. { return }
+        self.hot(b, Act::Select(key));
+        if on {
+            g.fill_round(b, 6., c.accent);
+            let at = |x: f32, y: f32| (b.x + 4. + x * 14. / 16., b.y + 4. + y * 14. / 16.);
+            g.line(at(3., 8.5), at(6.5, 12.), 1.8, c.accent_text); g.line(at(6.5, 12.), at(13., 4.5), 1.8, c.accent_text);
+            return;
+        }
         g.shadow(b, 6., 1., 3., [0., 0., 0., 0.15 * k]);
         g.fill_round(b, 6., fade(c.card, k));
         g.border(b, 6., 1.5, fade(c.stroke_strong, k));
@@ -345,8 +399,8 @@ impl App {
     fn folder_card(&self, b: R, f: &str) {
         let (g, c) = (&self.g, &self.c);
         if !self.visible(b.y - 20., b.h + 40.) { return }
-        let k = self.lifted(b, Act::Nav(Filter::Folder(f.into())));
-        if k == 0. && self.gliding() { g.baked(&format!("card folder {f}"), b, Some(c.layer), |b| self.folder_card_at(b, f, 0.)) } else { self.folder_card_at(b, f, k) }
+        let k = self.lifted(b, Act::Card(f.into()));
+        if k == 0. && self.gliding() && self.sel.is_empty() { g.baked(&format!("card folder {f}"), b, Some(c.layer), |b| self.folder_card_at(b, f, 0.)) } else { self.folder_card_at(b, f, k) }
     }
     fn folder_card_at(&self, b: R, f: &str, k: f32) {
         let (g, c, ar) = (&self.g, &self.c, self.ar);
@@ -376,14 +430,16 @@ impl App {
         let ty = place.y - b.y + 3.;
         g.text(f, Face::Ui, 14., 600, c.text, self.at(b, 69., ty, room, 19.), self.own(f));
         g.text(&count_text(self.count_in(f), ar), Face::Ui, 12., 400, c.text3, self.at(b, 69., ty + 21., room, 16.), self.start());
-        g.border(b, 8., 1., mix(c.stroke, c.stroke_strong, k));
-        self.select_box(self.at(b, 9., 9., 22., 22.), k);
+        self.edge(b, 8., mix(c.stroke, c.stroke_strong, k), &format!("f:{f}"));
+        self.select_box(self.at(b, 9., 9., 22., 22.), k, format!("f:{f}"));
     }
+    /// The border of a card, or the ring around a chosen one.
+    fn edge(&self, b: R, radius: f32, c: crate::gfx::Color, key: &str) { if self.sel.iter().any(|x| x == key) { self.g.border(b, radius, 2., self.c.accent) } else { self.g.border(b, radius, 1., c) } }
     fn folder_row(&self, b: R, f: &str) {
         let (g, c) = (&self.g, &self.c);
         if !self.visible(b.y, b.h) { return }
-        let hot = self.hot(b, Act::Nav(Filter::Folder(f.into())));
-        self.row(f, b, hot, self.meta(f, "icon"), self.meta(f, "cover"), "folder");
+        let hot = self.hot(b, Act::Card(f.into()));
+        self.row(&format!("f:{f}"), b, hot, self.meta(f, "icon"), self.meta(f, "cover"), "folder");
         let meta = count_text(self.count_in(f), self.ar);
         let w = g.width(&meta, 12., 400) + 1.;
         g.text(&meta, Face::Ui, 12., 400, c.text3, self.at(b, b.w - 45. - w, 0., w, 56.), self.start());
@@ -392,15 +448,15 @@ impl App {
     fn row(&self, key: &str, b: R, hot: bool, icon: &str, art: &str, fallback: &'static str) {
         let (g, c) = (&self.g, &self.c);
         g.fill_round(b, 6., if hot { c.card_hover } else { c.card });
-        g.border(b, 6., 1., c.stroke);
+        self.edge(b, 6., c.stroke, key);
         let i = self.at(b, 15., 12., 32., 32.);
         if art.is_empty() || !icon.is_empty() && fallback == "note" { g.fill_round(i, 6., c.hover); }
         else { self.art(art, i, [6.; 4]); }
         if !icon.is_empty() { g.emoji(icon, 18., i) } else if art.is_empty() { g.icon(fallback, i.inset(8.), c.text) }
-        self.select_box(self.at(b, b.w - 33., 17., 22., 22.), self.motion.ease(&format!("row {key}"), hot as u8 as f32, 120.));
+        self.select_box(self.at(b, b.w - 33., 17., 22., 22.), self.motion.ease(&format!("row {key}"), hot as u8 as f32, 120.), key.into());
     }
 
-    fn display_title(&self, n: &Value) -> String {
+    pub fn display_title(&self, n: &Value) -> String {
         if !s(n, "title").is_empty() { return s(n, "title").into() }
         s(n, "preview").lines().map(str::trim).find(|l| !l.is_empty()).map_or(t("untitled", self.ar).into(), |l| l.chars().take(60).collect())
     }
@@ -413,7 +469,7 @@ impl App {
         let (g, c, ar) = (&self.g, &self.c, self.ar);
         let hot = self.hot(b, Act::Note(s(n, "id").into()));
         let art = if s(n, "cover").is_empty() { s(n, "thumb") } else { s(n, "cover") };
-        self.row(s(n, "id"), b, hot, s(n, "icon"), art, "note");
+        self.row(&format!("n:{}", s(n, "id")), b, hot, s(n, "icon"), art, "note");
         if let Some(k) = crate::svg::color(s(n, "color")) { self.stripe(s(n, "color"), k, b.inset(1.), 5.); }
         // date, folder and pin from the far end
         let mut x = b.w - 45.;
@@ -432,7 +488,7 @@ impl App {
         let id = s(n, "id");
         let k = self.lifted(b, Act::Note(id.into()));
         // while the page glides, a card is drawn once and then only moved
-        if k == 0. && self.gliding() { self.g.baked(&format!("card {id}"), b, Some(self.c.layer), |b| self.note_card_at(b, n, 0.)) } else { self.note_card_at(b, n, k) }
+        if k == 0. && self.gliding() && self.sel.is_empty() { self.g.baked(&format!("card {id}"), b, Some(self.c.layer), |b| self.note_card_at(b, n, 0.)) } else { self.note_card_at(b, n, k) }
     }
     fn note_card_at(&self, b: R, n: &Value, k: f32) {
         let ar = self.ar;
@@ -489,7 +545,8 @@ impl App {
             g.circle(q.x + 12., q.y + 12., 12., c.card);
             g.icon("pin", q.inset(5.5), c.accent);
         }
-        g.border(b, 8., 1., mix(c.stroke, c.stroke_strong, k));
-        self.select_box(self.at(b, 9., 9., 22., 22.), k);
+        let key = format!("n:{}", s(n, "id"));
+        self.edge(b, 8., mix(c.stroke, c.stroke_strong, k), &key);
+        self.select_box(self.at(b, 9., 9., 22., 22.), k, key);
     }
 }

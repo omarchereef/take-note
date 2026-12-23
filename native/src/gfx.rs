@@ -27,6 +27,8 @@ impl R {
     /// Is `b` inside this box?
     pub fn holds(&self, b: R) -> bool { b.x >= self.x - 0.01 && b.y >= self.y - 0.01 && b.x + b.w <= self.x + self.w + 0.01 && b.y + b.h <= self.y + self.h + 0.01 }
     pub fn has(&self, (x, y): (f32, f32)) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
+    /// As high as `b` and beside it.
+    pub fn high(&self, b: R) -> R { R { y: b.y, h: b.h, ..*self } }
     pub fn inset(&self, d: f32) -> R { r(self.x + d, self.y + d, self.w - 2. * d, self.h - 2. * d) }
     fn d(&self) -> D2D_RECT_F { D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h } }
 }
@@ -152,6 +154,11 @@ impl Gfx {
             let _ = std::mem::ManuallyDrop::into_inner(p.geometricMask);
             Ok(())
         }
+    }
+    /// Everything until `unclip_round` is drawn together with this opacity.
+    pub fn faded(&self, q: R, opacity: f32) {
+        let p = D2D1_LAYER_PARAMETERS { contentBounds: q.d(), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity, ..Default::default() };
+        unsafe { self.t().PushLayer(&p, None); }
     }
     pub fn unclip_round(&self) { unsafe { self.t().PopLayer() } }
 
@@ -356,6 +363,25 @@ impl Gfx {
     }
 
     // ---------- text ----------
+    /// Names of the fonts on this computer.
+    pub fn families(&self) -> Vec<String> {
+        let mut out = vec![];
+        unsafe {
+            let mut set = None;
+            if self.dw.GetSystemFontCollection(&mut set, false).is_err() { return out }
+            let Some(set) = set else { return out };
+            for i in 0..set.GetFontFamilyCount() {
+                let Ok(names) = set.GetFontFamily(i).and_then(|f| f.GetFamilyNames()) else { continue };
+                let (mut at, mut ok) = (0, Default::default());
+                let _ = names.FindLocaleName(w!("en-us"), &mut at, &mut ok);
+                if !ok.as_bool() { at = 0; }
+                let mut u = [0u16; 128];
+                if names.GetString(at, &mut u).is_ok() { out.push(String::from_utf16_lossy(&u[..u.iter().position(|c| *c == 0).unwrap_or(0)])); }
+            }
+        }
+        out.sort_by_key(|n| n.to_lowercase());
+        out
+    }
     pub fn set_note_font(&mut self, family: &str) {
         self.note = (family != "TN Plex Arabic" && has_family(&self.system, family)).then(|| family.into());
         self.note_arabic = self.note.as_ref().is_some_and(|f| has_letter(&self.system, f, 0x0628));
@@ -510,6 +536,16 @@ impl Gfx {
             }
         }
         Some(())
+    }
+}
+/// The boxes around some letters of a layout drawn at `x`, `y`.
+pub fn boxes(l: &IDWriteTextLayout, from: usize, len: usize, x: f32, y: f32) -> Vec<R> {
+    let mut n = 0;
+    unsafe {
+        let _ = l.HitTestTextRange(from as u32, len as u32, x, y, None, &mut n);
+        let mut m = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+        if n == 0 || l.HitTestTextRange(from as u32, len as u32, x, y, Some(&mut m), &mut n).is_err() { return vec![] }
+        m[..n as usize].iter().map(|q| r(q.left, q.top, q.width, q.height)).collect()
     }
 }
 pub fn measure(l: &IDWriteTextLayout) -> (f32, f32) {

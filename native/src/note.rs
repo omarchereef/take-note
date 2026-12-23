@@ -1,10 +1,12 @@
 //! One open note: cover, icon, title, text with its formatting, and typing.
 use crate::{
     doc::{direction, Cell, Doc, Kind, Pos},
-    gfx::{fade, measure, r, Align, Face, Gfx, R},
+    field::Field,
+    gfx::{boxes, fade, measure, r, rgba, Align, Face, Gfx, R},
     library::s,
     look::{asset, cover, date, pattern, t, Theme},
-    ui::{Act, App},
+    over::Target,
+    ui::{Act, App, Focus},
 };
 use serde_json::Value;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -12,10 +14,12 @@ use windows::Win32::Graphics::DirectWrite::*;
 #[derive(Default)]
 pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, /// text box, from the top of the page
     pub x: f32, pub y: f32, w: f32, h: f32, /// box of the whole block (background, cell)
-    area: R, number: usize }
+    pub area: R, number: usize }
 
 pub struct Open {
     pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
+    /// the name as it is typed, and which properties were changed here since the last save
+    pub title: Field, mine: Vec<&'static str>, pub zoom: f32,
     width: f32, size: f32, weight: u16, line: f32, count: (usize, usize),
     /// changed since the last save, and whether that save failed
     pub touched: bool, pub failed: bool,
@@ -25,12 +29,29 @@ impl Open {
     pub fn new(note: Value, settings: &Value, g: &Gfx, store: &crate::store::Store) -> Open {
         let mut doc = Doc::from_html(s(&note, "html"));
         for i in &mut doc.images { i.size = asset(store, &i.src).and_then(|p| g.picture_size(&p)).unwrap_or((0., 0.)); }
-        let pick = |k: &str, d: &str| note["font"][k].as_f64().or(settings[d].as_f64());
-        Open {
-            size: pick("size", "fontSize").unwrap_or(16.) as f32, weight: pick("weight", "fontWeight").unwrap_or(400.) as u16, line: settings["lineHeight"].as_f64().unwrap_or(1.7) as f32,
+        let mut title = Field::new(s(&note, "title"));
+        title.go(0, false);
+        let mut o = Open {
+            title, mine: vec![], zoom: 1., size: 16., weight: 400, line: 1.7,
             lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., touched: false, failed: false,
-        }
+        };
+        o.measure(settings);
+        o
     }
+    pub fn text(&self, k: &str) -> &str { s(&self.note, k) }
+    /// A number of the note's own font, or the one of the settings.
+    pub fn pick(&self, settings: &Value, k: &str, d: &str, or: f64) -> f64 { self.note["font"][k].as_f64().or(settings[d].as_f64()).unwrap_or(or) }
+    /// Takes over the font size, weight and zoom.
+    pub fn measure(&mut self, settings: &Value) {
+        self.size = self.pick(settings, "size", "fontSize", 16.) as f32 * self.zoom;
+        self.weight = self.pick(settings, "weight", "fontWeight", 400.) as u16;
+        self.line = settings["lineHeight"].as_f64().unwrap_or(1.7) as f32;
+        self.drop_layouts();
+    }
+    pub fn set(&mut self, k: &'static str, v: Value) { self.note[k] = v; if !self.mine.contains(&k) { self.mine.push(k); } }
+    /// Nothing written yet, not even a title.
+    pub fn empty(&self) -> bool { self.title.str().trim().is_empty() && self.bare() }
+    pub fn bare(&self) -> bool { self.doc.paras.iter().all(|p| !matches!(p.kind, Kind::Image(_)) && p.text.iter().all(|c| char::from_u32(*c as u32).is_some_and(char::is_whitespace))) }
     pub fn font(&self, settings: &Value) -> String { let f = s(&self.note["font"], "family"); if f.is_empty() { s(settings, "fontFamily") } else { f }.into() }
     pub fn drop_layouts(&mut self) { self.lines.iter_mut().for_each(|l| l.layout = None); }
     fn scale(k: Kind) -> f32 { match k { Kind::H1 => 1.6, Kind::H2 => 1.3, Kind::H3 => 1.1, Kind::Pre => 0.88, _ => 1. } }
@@ -41,6 +62,7 @@ impl Open {
         let em = self.size;
         let (mut y, mut margin, mut before) = (top, 0f32, ar);
         let (mut list_rtl, mut number) = (ar, 0);
+        let numbers = crate::edit::numbers(&self.doc.paras);
         let mut i = 0;
         while i < self.doc.paras.len() {
             if let Some(cell) = self.doc.paras[i].cell {
@@ -57,14 +79,14 @@ impl Open {
             before = rtl;
             let z = em * Self::scale(kind);
             let list = matches!(kind, Kind::Check(_) | Kind::Bullet | Kind::Number);
-            if list && (p.first || i == 0 || !matches!(self.doc.paras[i - 1].kind, Kind::Check(_) | Kind::Bullet | Kind::Number)) { list_rtl = rtl; number = 0; }
-            if kind == Kind::Number { number += 1; }
+            if kind == Kind::Number { number = numbers[i]; }
+            if list && (p.first || i == 0 || !matches!(self.doc.paras[i - 1].kind, Kind::Check(_) | Kind::Bullet | Kind::Number)) { list_rtl = rtl; }
             let last = list && self.doc.paras.get(i + 1).is_none_or(|n| n.first || !matches!(n.kind, Kind::Check(_) | Kind::Bullet | Kind::Number));
             let (mt, mb) = match kind {
                 Kind::Text => (0., 0.35 * z),
                 Kind::H1 | Kind::H2 => (0.6 * z, 0.3 * z),
                 Kind::H3 => (0.5 * z, 0.25 * z),
-                Kind::Check(_) | Kind::Bullet | Kind::Number => (if number <= 1 && p.first { 0.2 } else { 0.15 } * em, if last { 0.5 } else { 0.15 } * em),
+                Kind::Check(_) | Kind::Bullet | Kind::Number => (if p.first { 0.2 } else { 0.15 } * em, if last { 0.5 } else { 0.15 } * em),
                 Kind::Quote | Kind::Image(_) => (0.4 * em, 0.4 * em),
                 Kind::Callout(_) | Kind::Pre => (0.5 * z, 0.5 * z),
                 Kind::Rule => (em, em),
@@ -83,7 +105,7 @@ impl Open {
             }
             if let Kind::Image(n) = kind {
                 let m = &self.doc.images[n as usize];
-                let iw = m.width.unwrap_or(m.size.0).min(bw);
+                let iw = m.part.map(|p| p * bw).or(m.width).unwrap_or(m.size.0).min(bw);
                 let ih = if m.size.0 > 0. { iw * m.size.1 / m.size.0 } else { 0. };
                 let ix = if rtl { bx + bw - iw } else { bx };
                 self.lines[i] = Line { rtl, x: ix, y, w: iw, h: ih, area: r(ix, y, iw, ih), ..Default::default() };
@@ -182,6 +204,15 @@ impl Open {
         let m: DWRITE_HIT_TEST_METRICS = m;
         Pos { p, i: (m.textPosition as usize + if tr.as_bool() { m.length as usize } else { 0 }).min(self.doc.len(p)) }
     }
+    pub fn rtl(&self, p: usize) -> bool { self.lines[p].rtl }
+    /// The place in paragraph `p` nearest to a point.
+    pub fn hit_in(&self, p: usize, x: f32, y: f32) -> Pos {
+        let l = &self.lines[p];
+        let (mut tr, mut ins, mut m) = Default::default();
+        if let Some(t) = &l.layout { unsafe { let _ = t.HitTestPoint(x - l.x, (y - l.y).clamp(0., l.h - 1.), &mut tr, &mut ins, &mut m); } }
+        let m: DWRITE_HIT_TEST_METRICS = m;
+        Pos { p, i: (m.textPosition as usize + if tr.as_bool() { m.length as usize } else { 0 }).min(self.doc.len(p)) }
+    }
     /// One letter (with its marks) before or after the caret.
     pub fn step(&self, forward: bool) -> Pos {
         let Pos { p, i } = self.doc.caret;
@@ -192,52 +223,53 @@ impl Open {
         Pos { p, i: if forward { (m.textPosition + m.length.max(1)) as usize } else { m.textPosition as usize }.min(self.doc.len(p)) }
     }
     /// Caret on the page: x, y, height.
-    pub fn caret(&self) -> (f32, f32, f32) {
-        let Pos { p, i } = self.doc.caret;
+    pub fn caret(&self) -> (f32, f32, f32) { self.place(self.doc.caret) }
+    pub fn place(&self, Pos { p, i }: Pos) -> (f32, f32, f32) {
         let l = &self.lines[p];
         let (mut x, mut y, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
         if let Some(t) = &l.layout { unsafe { let _ = t.HitTestTextPosition(i as u32, false, &mut x, &mut y, &mut m); } }
         (l.x + x, l.y + y, m.height.max(self.size * self.line))
     }
-    pub fn type_text(&mut self, text: &str) {
-        let old = self.doc.paras.len();
-        let first = self.doc.insert(text);
-        let (new, last) = (self.doc.paras.len(), self.doc.caret.p);
-        let end = (last + 1 + old).saturating_sub(new).clamp(first + 1, old);
-        self.lines.splice(first..end, (first..=last).map(|_| Line::default()));
-        self.lines.resize_with(new, Line::default);
-        // a selection over several cells changed them all
-        if self.doc.paras[first].cell.is_some() { for (l, p) in self.lines.iter_mut().zip(&self.doc.paras) { if p.cell.is_some() { l.layout = None; } } }
+    /// Runs a change of the text and forgets the layouts of what changed.
+    pub fn edit(&mut self, f: impl FnOnce(&mut Doc)) {
+        self.doc.history.change = (0, 0, 0);
+        f(&mut self.doc);
+        let (at, was, new) = self.doc.history.change;
         self.goal_x = None;
+        if was + new == 0 { return }
+        self.lines.splice(at..at + was, (0..new).map(|_| Line::default()));
         self.count = self.doc.count();
         self.touched = true;
     }
     /// Writes the note to its file. Another program may have changed that file meanwhile: then this text goes to a copy.
     pub fn save(&mut self, store: &mut crate::store::Store, ar: bool) -> Result<(), String> {
-        if !self.touched { return Ok(()) }
+        if !self.touched && self.mine.is_empty() { return Ok(()) }
         let mut n = self.note.clone();
         n["html"] = self.doc.to_html().into();
         n["text"] = self.doc.saved_text().into();
         if let Some(disk) = store.read_note(s(&n, "id")).map_err(|e| format!("{e:?}"))? {
             if disk["updated"].as_f64() != self.note["updated"].as_f64() && disk["html"] != self.note["html"] {
                 n["id"] = crate::store::uid().into();
-                n["title"] = format!("{} ({})", s(&n, "title"), t("copy", ar)).trim().into();
+                self.mine.clear();
+                n["title"] = format!("{} ({})", s(&n, "title"), t("copyOf", ar)).trim().into();
             } else {
                 // what is not edited here stays as the file has it
-                for k in ["title", "pinned", "color", "font", "icon", "cover", "paper", "pattern", "folder"] { n[k] = disk[k].clone(); }
+                for k in ["title", "pinned", "color", "font", "icon", "cover", "paper", "pattern", "folder"] { if !self.mine.contains(&k) { n[k] = disk[k].clone(); } }
             }
         }
-        n["updated"] = crate::store::now_ms().into();
+        if self.touched { n["updated"] = crate::store::now_ms().into(); }
         let r = store.save_note(&n).map_err(|e| format!("{e:?}"));
         self.failed = r.is_err();
         let r = r?;
         n["folder"] = r["folder"].clone(); n["path"] = r["path"].clone();
+        if s(&n, "title") != self.title.str().trim() { self.title = Field::new(s(&n, "title")); }
         self.note = n;
+        self.mine.clear();
         self.touched = false;
         Ok(())
     }
     /// Words and letters with the title, for the status bar.
-    pub fn words(&self) -> (usize, usize) { let n = s(&self.note, "title"); (self.count.0 + n.split_whitespace().count(), self.count.1 + n.encode_utf16().count()) }
+    pub fn words(&self) -> (usize, usize) { let n = self.title.str(); (self.count.0 + n.split_whitespace().count(), self.count.1 + n.encode_utf16().count()) }
 }
 
 impl App {
@@ -283,7 +315,7 @@ impl App {
         pattern(g, s(note, "pattern"), q, self.whole(o.scroll));
         let oy = q.y - self.whole(o.scroll); // page to window
         let (ch, row, ty, _) = self.head(o);
-        if ch > 0. && oy + ch > q.y { cover(g, &self.store, s(note, "cover"), r(a.x, oy, a.w, ch)); }
+        if ch > 0. && oy + ch > q.y { self.paint_cover(o, r(a.x, oy, a.w, ch)); }
         let col = r(x, oy, w, 0.);
 
         // icon, and the buttons that appear while the mouse is on the page
@@ -292,7 +324,7 @@ impl App {
         if !icon.is_empty() {
             let iw = 56. * 1.373 + 8.;
             let b = self.at(col, 0., row - 69.6, iw, 69.6);
-            if self.hot(b, Act::Inert("icon")) { g.fill_round(b, 8., c.hover); }
+            if self.hot(b, Act::Icons(Target::Note)) { g.fill_round(b, 8., c.hover); }
             g.emoji(icon, 56., b);
             bx = iw + 6.;
         }
@@ -305,7 +337,7 @@ impl App {
                 let i = if img.is_empty() { 0. } else { 20. };
                 let bw = g.width(&label, 13., 400) + 16. + i;
                 let b = self.at(col, bx, row - 28., bw, 28.);
-                let hot = self.hot(b, Act::Inert(name));
+                let hot = self.hot(b, match name { "addIcon" => Act::Icons(Target::Note), "addCover" => Act::Covers(Target::Note), _ => Act::Paper });
                 if hot { g.fill_round(b, 4., fade(c.hover, k)); }
                 let ink = fade(if hot { c.text2 } else { c.text3 }, k);
                 if !img.is_empty() { g.icon(img, self.at(b, 8., 7., 14., 14.), ink); }
@@ -313,10 +345,8 @@ impl App {
                 bx += bw + 4.;
             }
         }
-        let title = s(note, "title");
-        let (shown, ink) = if title.is_empty() { (t("title", ar), c.text3) } else { (title, c.text) };
         let th = o.size * 1.75 * o.line + 8.;
-        g.text(shown, Face::Note, o.size * 1.75, 700, ink, r(x, oy + ty, w, th), self.own(shown));
+        self.paint_field(r(x, oy + ty, w, th), &o.title, Focus::Title, t("title", ar), (Face::Note, o.size * 1.75, 700), c.text, c.text3);
         // details
         let my = ty + th + 2.;
         let when = format!("{} {}", t("edited", ar), date(note["updated"].as_f64().unwrap_or(0.), true, ar));
@@ -325,7 +355,9 @@ impl App {
         let chip = |mx: &mut f32, img: &'static str, s: &str| {
             let cw = g.width(s, 12., 400) + 32.;
             let b = self.at(col, *mx + 11., my, cw, 24.4);
+            let hot = img == "folder" && self.hot(b, Act::MoveMenu(vec![o.text("id").into()]));
             g.fill_round(b, 10., c.hover);
+            if hot { g.fill_round(b, 10., c.hover); }
             g.icon(img, self.at(b, 8., 6.2, 12., 12.), c.text3);
             g.text(s, Face::Ui, 12., 400, c.text3, self.at(b, 24., 0., cw - 31., 24.4), self.start());
             *mx += 12. + cw;
@@ -337,6 +369,50 @@ impl App {
         g.unclip();
         self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
         self.scrollbar(q, o.scroll, o.content_h);
+    }
+
+    fn paint_cover(&self, o: &Open, b: R) {
+        let (g, ar) = (&self.g, self.ar);
+        let art = o.text("cover");
+        cover(g, &self.store, self.moving_cover.as_deref().unwrap_or(art), b);
+        let moving = self.moving_cover.is_some();
+        let hot = self.hot(b, if moving { Act::CoverDrag } else { Act::Held });
+        if !hot && !moving { return }
+        let picture = !art.starts_with("gradient:") && !art.starts_with("art:");
+        let all: Vec<(&str, Act, bool)> = if moving { vec![(t("savePosition", ar), Act::CoverSave, true), (t("cancel", ar), Act::CoverCancel, false)] } else {
+            let mut v = vec![(t("changeCover", ar), Act::Covers(Target::Note), false), (t("removeCover", ar), Act::SetCover(Target::Note, String::new()), false)];
+            if picture { v.insert(0, (t("reposition", ar), Act::CoverMove, false)); }
+            v
+        };
+        let widths: Vec<f32> = all.iter().map(|x| self.button_w(x.0, "", true)).collect();
+        let mut x = b.w - 16. - widths.iter().sum::<f32>() - 6. * (widths.len() as f32 - 1.);
+        for ((label, act, main), w) in all.into_iter().zip(widths) {
+            let k = self.at(b, x, b.h - 40., w, 28.);
+            let hot = self.hot(k, act);
+            g.fill_round(k, 4., if main { self.c.accent } else { rgba(0xffffff, if hot { 1. } else { 0.85 }) });
+            g.text(label, Face::Ui, 12.5, 400, if main { self.c.accent_text } else { crate::gfx::rgb(0x1a1a1a) }, k, Align::Center);
+            x += w + 6.;
+        }
+        if moving {
+            let s = t("dragToReposition", ar);
+            let w = g.width(s, 13., 400) + 28.;
+            let k = r(b.x + (b.w - w) / 2., b.y + b.h / 2. - 15., w, 30.);
+            g.fill_round(k, 15., rgba(0, 0.55));
+            g.text(s, Face::Ui, 13., 400, [1.; 4], k, Align::Center);
+        }
+    }
+    /// The cover while the mouse moves it by `dx`, `dy`.
+    pub fn drag_cover(&mut self, dx: f32, dy: f32) {
+        let (Some(c), Some(i)) = (self.moving_cover.clone(), self.active) else { return };
+        let (base, at) = c.split_once("#p=").unwrap_or((&c, "50,50"));
+        let (x, y) = at.split_once(',').map_or((50., 50.), |(x, y)| (x.parse().unwrap_or(50f32), y.parse().unwrap_or(50f32)));
+        let Some((pw, ph)) = asset(&self.store, base).and_then(|p| self.g.picture_size(&p)) else { return };
+        let (a, _, _) = self.column(self.view(), self.tabs[i].content_h > self.view().h);
+        let h = self.head(&self.tabs[i]).0;
+        let k = (a.w / pw).max(h / ph);
+        let go = |at: f32, d: f32, over: f32| if over > 0.5 { (at - d / over * 100.).clamp(0., 100.) } else { at };
+        self.moving_cover = Some(format!("{base}#p={:.2},{:.2}", go(x, dx, pw * k - a.w), go(y, dy, ph * k - h)));
+        self.redraw();
     }
 
     fn paint_text(&self, o: &Open, c: &Theme, q: R, oy: f32) {
@@ -389,21 +465,20 @@ impl App {
                 Kind::Quote => { ink = c.text2; g.fill(r(mark(0., 3.), area.y, 3., area.h), c.accent); }
                 Kind::Callout(n) => {
                     g.fill_round(area, 8., c.hover);
-                    g.emoji(&o.doc.icons[n as usize], em * 1.15, r(mark(0.8 * em, em * 1.58), area.y + 0.55 * em * 1.15, em * 1.58, em * 1.15 * o.line));
+                    let b = r(mark(0.8 * em, em * 1.58), area.y + 0.55 * em * 1.15, em * 1.58, em * 1.15 * o.line);
+                    self.hot(b, Act::Icons(Target::Callout(i)));
+                    g.emoji(&o.doc.icons[n as usize], em * 1.15, b);
                 }
                 Kind::Pre => g.fill_round(area, 8., c.hover),
                 Kind::Rule => g.fill(area, c.stroke_strong),
                 Kind::Image(n) => if let Some(f) = asset(&self.store, &o.doc.images[n as usize].src) {
                     if g.clip_round(area, [6.; 4]).is_ok() { g.picture(&f, area, 0.5, 0.5); g.unclip_round(); }
-                    if a != z && i >= a.p && i <= z.p { g.border(R { x: area.x - 2., y: area.y - 2., w: area.w + 4., h: area.h + 4. }, 8., 2., c.accent); }
+                    if (a != z || self.focus == Focus::Body) && i >= a.p && i <= z.p { g.border(R { x: area.x - 2., y: area.y - 2., w: area.w + 4., h: area.h + 4. }, 8., 2., c.accent); }
                 },
                 _ => {}
             }
             let Some(layout) = &l.layout else { continue };
-            let boxes = |from: usize, len: usize, f: &dyn Fn(R)| {
-                let (mut m, mut n) = ([DWRITE_HIT_TEST_METRICS::default(); 64], 0);
-                if unsafe { layout.HitTestTextRange(from as u32, len as u32, tx, ty, Some(&mut m), &mut n) }.is_ok() { for q in &m[..n as usize] { f(r(q.left, q.top, q.width, q.height)); } }
-            };
+            let boxes = |from: usize, len: usize, f: &dyn Fn(R)| boxes(layout, from, len, tx, ty).into_iter().for_each(f);
             // highlights are as high as the letters
             let mut k = 0;
             while k < p.style.len() {
@@ -415,13 +490,17 @@ impl App {
                 }
                 k = e;
             }
+            if let Some(f) = &self.finding {
+                let h = g.content(Face::Note, em * Open::scale(p.kind));
+                for (n, (x, y)) in f.all.iter().enumerate().skip(f.all.partition_point(|x| x.0.p < i)).take_while(|x| x.1.0.p == i) { boxes(x.i, y.i - x.i, &|b| g.fill(r(b.x, b.y + (b.h - h) / 2., b.w, h), if n == f.at { rgba(0xff8c00, 0.8) } else { rgba(0xffc800, 0.45) })); }
+            }
             if a != z && i >= a.p && i <= z.p {
                 let (from, to) = (if i == a.p { a.i } else { 0 }, if i == z.p { z.i } else { p.text.len() });
                 boxes(from, to - from, &|b| g.fill(r(b.x, b.y, b.w.max(4.), b.h), c.sel));
             }
             g.text_at(layout, tx, ty, ink);
         }
-        if self.caret_on {
+        if self.caret_on && self.focus == Focus::Body {
             let (x, y, h) = o.caret();
             let letters = g.content(Face::Note, em * Open::scale(o.doc.paras[o.doc.caret.p].kind));
             if !matches!(o.doc.paras[o.doc.caret.p].kind, Kind::Image(_) | Kind::Rule) { g.fill(r(x.round() - if o.lines[o.doc.caret.p].rtl { 1. } else { 0. }, y + oy + (h - letters) / 2., 1., letters), c.accent); }

@@ -28,13 +28,33 @@ pub struct Para {
 pub struct From { inner: (usize, usize), tag: (usize, usize), kind: Kind }
 /// A piece of the saved HTML that holds `paras` paragraphs.
 pub struct Block { range: (usize, usize), paras: usize }
+#[derive(Clone)]
 pub struct Table { pub cols: u16, pub header: bool }
-pub struct Image { pub tag: String, pub src: String, pub width: Option<f32>, pub size: (f32, f32) }
+#[derive(Clone)]
+pub struct Image { pub tag: String, pub src: String, /// in pixels, or in parts of the line
+    pub width: Option<f32>, pub part: Option<f32>, pub size: (f32, f32) }
+impl Image {
+    pub fn new(src: &str, more: &str) -> Image { Image::read(&format!("img src=\"{}\"{more}", escape(src).replace('"', "&quot;"))) }
+    fn read(tag: &str) -> Image {
+        let w = css(tag, "width").or(attr(tag, "width"));
+        Image { tag: format!("<{tag}>"), src: attr(tag, "src").unwrap_or_default(), width: w.as_ref().and_then(|w| w.trim_end_matches("px").parse().ok()), part: w.and_then(|w| w.strip_suffix('%')?.parse::<f32>().ok()).map(|p| p / 100.), size: (0., 0.) }
+    }
+    /// The same picture, `k` percent of the line wide.
+    pub fn sized(&self, k: f32) -> Image {
+        let tag = &self.tag[1..self.tag.len() - 1];
+        let mut style: String = attr(tag, "style").unwrap_or_default().split(';').filter(|d| !d.trim().is_empty() && !d.trim().starts_with("width")).map(|d| format!("{};", d.trim())).collect();
+        style += &format!("width: {k}%");
+        let bare = match tag.find(" style=\"") { Some(a) => { let z = tag[a + 8..].find('"').map_or(tag.len(), |z| a + 9 + z); format!("{}{}", &tag[..a], &tag[z..]) } None => tag.into() };
+        Image { size: self.size, ..Image::read(&format!("{bare} style=\"{style}\"")) }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Pos { pub p: usize, pub i: usize }
 
-pub struct Doc { html: String, blocks: Vec<Block>, pub paras: Vec<Para>, pub styles: Vec<Style>, pub tables: Vec<Table>, pub images: Vec<Image>, pub icons: Vec<String>, pub caret: Pos, pub anchor: Pos }
+pub struct Doc { html: String, blocks: Vec<Block>, pub paras: Vec<Para>, pub styles: Vec<Style>, pub tables: Vec<Table>, pub images: Vec<Image>, pub icons: Vec<String>, pub caret: Pos, pub anchor: Pos,
+    /// the look chosen for the next letter
+    pub pending: Option<u16>, pub history: crate::edit::History }
 
 /// Direction of the first strong letter, like the current TakeNote: Some(true) = right to left.
 pub fn direction(text: &[u16]) -> Option<bool> {
@@ -57,7 +77,7 @@ const BLOCKS: [&str; 10] = ["p", "div", "h1", "h2", "h3", "li", "blockquote", "p
 
 impl Doc {
     pub fn from_html(html: &str) -> Doc {
-        let mut d = Doc { html: html.into(), blocks: vec![], paras: vec![], styles: vec![Style::default()], tables: vec![], images: vec![], icons: vec![], caret: Pos::default(), anchor: Pos::default() };
+        let mut d = Doc { html: html.into(), blocks: vec![], paras: vec![], styles: vec![Style::default()], tables: vec![], images: vec![], icons: vec![], caret: Pos::default(), anchor: Pos::default(), pending: None, history: Default::default() };
         let (mut lists, mut inline, mut blocks): (Vec<(Kind, bool)>, Vec<(String, u16)>, Vec<String>) = Default::default();
         let mut cur: Option<Para> = None;
         let (mut cell, mut in_table) = (None::<Cell>, false);
@@ -90,6 +110,8 @@ impl Doc {
             let straight = inline.is_empty();
             let blocky = BLOCKS.contains(&n) || matches!(n, "ul" | "ol" | "table" | "tbody" | "thead" | "tr" | "hr" | "img");
             if blocky { if let Some(p) = &mut cur { if let Some(f) = &mut p.from { f.inner.1 = at; if !straight { p.from = None; } } } }
+            // the empty start of a cell that holds a block of its own
+            if blocky && !close && n != "br" && cur.as_ref().is_some_and(|p| p.cell.is_some() && p.kind == Kind::Text && p.text.is_empty() && p.from.is_some_and(|f| f.inner.0 == at)) && !matches!(n, "p" | "div" | "img") { cur = None; }
             // whole blocks of the page are told apart, so that those left alone are saved as they were
             if depth == 0 && !close && blocky && n != "img" {
                 d.flush(&mut cur);
@@ -115,8 +137,7 @@ impl Doc {
                     // the paragraph around a picture disappears when it holds nothing else
                     if cur.as_ref().is_some_and(|p| p.text.is_empty()) { cur = None; }
                     d.flush(&mut cur);
-                    let width = css(tag, "width").or(attr(tag, "width")).and_then(|w| w.trim_end_matches("px").parse().ok());
-                    d.images.push(Image { tag: format!("<{tag}>"), src: attr(tag, "src").unwrap_or_default(), width, size: (0., 0.) });
+                    d.images.push(Image::read(tag));
                     d.flush(&mut Some(new(Kind::Image(d.images.len() as u16 - 1), 0, false, None, cell, at, (0, 0))));
                 }
                 ("br", _) => {
@@ -251,13 +272,13 @@ impl Doc {
             let q = &mut self.paras[p];
             if matches!(q.kind, Kind::Rule | Kind::Image(_)) { continue }
             let u: Vec<u16> = line.encode_utf16().collect();
-            let like = q.style.get(i.wrapping_sub(1)).or(q.style.first()).copied().unwrap_or(0);
+            let like = self.pending.or(q.style.get(i.wrapping_sub(1)).copied()).or(q.style.first().copied()).unwrap_or(0);
             q.clean = false;
             q.text.splice(i..i, u.iter().copied());
             q.style.splice(i..i, std::iter::repeat_n(like, u.len()));
             self.caret.i += u.len();
         }
-        self.anchor = self.caret;
+        (self.anchor, self.pending) = (self.caret, None);
         first
     }
     pub fn selected_text(&self) -> String {
@@ -274,9 +295,9 @@ impl Doc {
     }
     /// The words alone, as TakeNote keeps them for search and previews: list marks, icons and table bars included.
     pub fn plain(&self) -> String {
-        let (mut out, mut number) = (String::new(), 0);
+        let mut out = String::new();
+        let numbers = crate::edit::numbers(&self.paras);
         for (i, p) in self.paras.iter().enumerate() {
-            number = if p.kind == Kind::Number { if p.first { 1 } else { number + 1 } } else { 0 };
             if i > 0 {
                 let beside = match (p.cell, self.paras[i - 1].cell) { (Some(a), Some(b)) if a.table == b.table && a.row == b.row => if a.col == b.col { Some(" ") } else { Some(" | ") }, _ => None };
                 out.push_str(beside.unwrap_or("\n"));
@@ -285,7 +306,7 @@ impl Doc {
                 Kind::Check(true) => out.push_str("☑ "),
                 Kind::Check(false) => out.push_str("☐ "),
                 Kind::Bullet => out.push_str("• "),
-                Kind::Number => out.push_str(&format!("{number}. ")),
+                Kind::Number => out.push_str(&format!("{}. ", numbers[i])),
                 Kind::Callout(i) => { out.push_str(&self.icons[i as usize]); out.push(' '); }
                 Kind::Rule => out.push_str("———"),
                 _ => {}
@@ -315,18 +336,21 @@ impl Doc {
         let (mut next, mut i) = (0, 0);
         while i < self.paras.len() {
             let n = self.paras[i].block;
-            let end = (i..self.paras.len()).find(|&j| self.paras[j].block != n).unwrap_or(self.paras.len());
+            // items that joined the list before are written with it
+            let joined = |j: usize| { let (a, b) = (&self.paras[j - 1], &self.paras[j]); b.kind.list() && !b.first && a.kind.list() && a.cell.is_none() && b.cell.is_none() };
+            let end = (i + 1..self.paras.len()).find(|&j| self.paras[j].block != self.paras[j - 1].block && !joined(j)).unwrap_or(self.paras.len());
             let own = &self.paras[i..end];
             i = end;
+            let (n, last) = (own.iter().map(|p| p.block).min().unwrap(), own.iter().map(|p| p.block).filter(|b| *b != usize::MAX).max().unwrap_or(n));
             if n == usize::MAX {
                 // the line that was only offered to type in
-                if own.len() > 1 || !own[0].text.is_empty() { self.write(own, &mut out); }
+                if i < self.paras.len() || own.len() > 1 || !own[0].text.is_empty() || own[0].kind != Kind::Text { self.write(own, &mut out); }
                 continue;
             }
             // what lies between the blocks and holds no paragraph
             while next < n { if self.blocks[next].paras == 0 { out.push_str(self.part(self.blocks[next].range)); } next += 1; }
-            next = n + 1;
-            let whole = own.len() == self.blocks[n].paras && own.iter().all(|p| p.clean || p.from.is_some());
+            next = next.max(last + 1);
+            let whole = last == n && own.len() == self.blocks[n].paras && own.iter().all(|p| p.clean || p.from.is_some());
             if !whole { self.write(own, &mut out); continue }
             let mut at = self.blocks[n].range.0;
             for p in own.iter().filter(|p| !p.clean) {
@@ -353,7 +377,7 @@ impl Doc {
     fn part(&self, r: (usize, usize)) -> &str { &self.html[r.0..r.1] }
 
     /// Writes paragraphs anew.
-    fn write(&self, own: &[Para], out: &mut String) {
+    pub fn write(&self, own: &[Para], out: &mut String) {
         let mut open: Vec<(&str, Kind, bool)> = vec![]; // lists around: tag, kind, whether an item is open
         fn close(open: &mut Vec<(&str, Kind, bool)>, to: usize, out: &mut String) {
             while open.len() > to { let (tag, _, item) = open.pop().unwrap(); if item { out.push_str("</li>"); } out.push_str(&format!("</{tag}>")); }
@@ -385,7 +409,9 @@ impl Doc {
                     out.push_str("<tr>");
                     for cell in row.chunk_by(|a, b| a.cell == b.cell) {
                         out.push_str("<td>");
-                        for p in cell { if let Kind::Image(n) = p.kind { out.push_str(&self.images[n as usize].tag) } else if cell.len() > 1 { out.push_str("<p>"); self.words(p, out); out.push_str("</p>"); } else { self.words(p, out) } }
+                        let all_text = cell.iter().all(|p| matches!(p.kind, Kind::Text | Kind::Image(_)) && p.forced.is_none());
+                        if !all_text { let inner: Vec<Para> = cell.iter().map(|p| Para { cell: None, ..p.clone() }).collect(); self.write(&inner, out); }
+                        else { for p in cell { if let Kind::Image(n) = p.kind { out.push_str(&self.images[n as usize].tag) } else if cell.len() > 1 { out.push_str("<p>"); self.words(p, out); out.push_str("</p>"); } else { self.words(p, out) } } }
                         out.push_str("</td>");
                     }
                     out.push_str("</tr>");

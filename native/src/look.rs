@@ -36,15 +36,17 @@ pub fn t(key: &str, ar: bool) -> &'static str {
         "both" => ("Both", "الكل"), "new" => ("New note", "ملاحظة جديدة"), "file" => ("File", "ملف"), "edit" => ("Edit", "تحرير"), "view" => ("View", "عرض"), "support" => ("Support", "الدعم"),
         "untitled" => ("Untitled", "بدون عنوان"), "title" => ("Title", "العنوان"), "edited" => ("Edited", "آخر تعديل"), "noFolder" => ("No folder", "بدون مجلد"),
         "addIcon" => ("Add icon", "إضافة أيقونة"), "addCover" => ("Add cover", "إضافة غلاف"), "paper" => ("Paper", "الورقة"), "words" => ("words", "كلمة"), "chars" => ("characters", "حرف"),
-        "saving" => ("Saving…", "جارٍ الحفظ…"), "saveError" => ("Not saved", "لم يُحفظ"), "copy" => ("copy", "نسخة"), "closeAnyway" => ("Some changes could not be saved. Close anyway and lose them?", "تعذّر حفظ بعض التغييرات. هل تريد الإغلاق وفقدانها؟"),
+        "saving" => ("Saving…", "جارٍ الحفظ…"), "saveError" => ("Not saved", "لم يُحفظ"), "copyOf" => ("copy", "نسخة"), "closeAnyway" => ("Some changes could not be saved. Close anyway and lose them?", "تعذّر حفظ بعض التغييرات. هل تريد الإغلاق وفقدانها؟"),
         "saved" => ("Saved", "تم الحفظ"), "empty" => ("No notes here yet", "لا توجد ملاحظات هنا بعد"), "trashEmpty" => ("The recycle bin is empty", "سلة المحذوفات فارغة"),
         "body" => ("Start writing, or type / for blocks…", "ابدأ الكتابة، أو اكتب / لإدراج عنصر…"), "plex" => ("IBM Plex Sans Arabic (built-in)", "IBM Plex Sans Arabic (مدمج)"),
         "w100" => ("Thin", "رفيع جدًا"), "w200" => ("Extra Light", "رفيع"), "w300" => ("Light", "خفيف"), "w400" => ("Regular", "عادي"), "w500" => ("Medium", "متوسط"),
         "w600" => ("Semibold", "شبه عريض"), "w700" => ("Bold", "عريض"), "w800" => ("Extra Bold", "عريض جدًا"), "w900" => ("Black", "أسود"),
-        _ => ("", ""),
+        _ => return crate::words::word(key, ar),
     };
     if ar { a } else { en }
 }
+/// A sentence with a word put in.
+pub fn with(key: &str, ar: bool, what: &str) -> String { t(key, ar).replace("{0}", what) }
 pub fn count_text(n: usize, ar: bool) -> String { match (n, ar) { (1, true) => "ملاحظة واحدة".into(), (1, _) => "1 note".into(), (_, true) => format!("{n} ملاحظات"), _ => format!("{n} notes") } }
 
 fn local(ms: f64) -> SYSTEMTIME {
@@ -53,6 +55,17 @@ fn local(ms: f64) -> SYSTEMTIME {
     let (mut u, mut l) = Default::default();
     unsafe { let _ = FileTimeToSystemTime(&f, &mut u); let _ = SystemTimeToTzSpecificLocalTime(None, &u, &mut l); }
     l
+}
+/// The time and the date as Windows writes them.
+pub fn now(_ar: bool) -> String {
+    use windows::Win32::Globalization::*;
+    let l = local(crate::store::now_ms() as f64);
+    let (mut a, mut b) = ([0u16; 80], [0u16; 80]);
+    unsafe {
+        let n = GetTimeFormatEx(None, TIME_NOSECONDS, Some(&l), None, Some(&mut a));
+        let m = GetDateFormatEx(None, DATE_SHORTDATE, Some(&l), None, Some(&mut b), None);
+        format!("{} {}", String::from_utf16_lossy(&a[..(n.max(1) - 1) as usize]), String::from_utf16_lossy(&b[..(m.max(1) - 1) as usize]))
+    }
 }
 pub fn date(ms: f64, with_time: bool, ar: bool) -> String {
     if ms <= 0. { return String::new() }
@@ -92,6 +105,8 @@ pub fn asset(s: &Store, url: &str) -> Option<std::path::PathBuf> {
     let (bucket, file) = url.strip_prefix("tnasset://")?.split_once('/')?;
     s.asset_path(bucket, file.split(['#', '?']).next()?)
 }
+/// Names of the drawn covers.
+pub fn arts() -> impl Iterator<Item = &'static str> { ART.iter().map(|a| a.0) }
 /// `art:<name>`, `gradient:<n>` or a picture with an optional position `#p=x,y`.
 pub fn cover(gfx: &Gfx, s: &Store, cover: &str, q: R) {
     if let Some(name) = cover.strip_prefix("art:") {

@@ -29,7 +29,8 @@ function usage(root) {
   const all = JSON.parse(ps(`$p=@{}; Get-CimInstance Win32_PerfRawData_PerfProc_Process | % { $p[[int]$_.IDProcess]=[double]$_.WorkingSetPrivate }; Get-CimInstance Win32_Process | % { [pscustomobject]@{ id=$_.ProcessId; up=$_.ParentProcessId; name=$_.Name; cpu=([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e4; mem=$p[[int]$_.ProcessId] } } | ConvertTo-Json -Compress`));
   const tree = new Set([root]);
   for (let n = 0; n !== tree.size;) { n = tree.size; for (const p of all) if (tree.has(p.up)) tree.add(p.id); }
-  const mine = all.filter((p) => tree.has(p.id) && !/conhost/i.test(p.name));
+  // the spell checker of Windows works for the app in a process of its own
+  const mine = all.filter((p) => (tree.has(p.id) || /^MsSpellCheckingHost/i.test(p.name)) && !/conhost/i.test(p.name));
   return { mem: mine.reduce((s, p) => s + (p.mem || 0), 0) / 1048576, cpu: mine.reduce((s, p) => s + p.cpu, 0), count: mine.length };
 }
 

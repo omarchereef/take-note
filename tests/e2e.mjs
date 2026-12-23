@@ -68,6 +68,7 @@ const check = async (name, fn) => {
 const wait = 'const wait=async(f)=>{for(let i=0;i<60;i++){const v=await f();if(v)return true;await new Promise(r=>setTimeout(r,100));}return false;};';
 
 await connect();
+for (let i = 0; i < 100 && !(await ev(`return typeof App!=='undefined'&&!!document.querySelector('#tabs .tab')`).catch(() => false)); i++) await sleep(100);
 await check('starts with the old settings and notes', () => ev(`${wait} return wait(()=>window.App?.settings.theme==='dark'&&document.documentElement.lang==='ar'&&Library.data?.notes.length===1&&Library.data.notes[0].folder==='عمل')`.replace('window.App', 'App')));
 await check('opens the file from the command line', () => ev(`${wait} return wait(()=>App.activeEditor()?.ta?.value==='from the command line')`));
 await check('shows pictures of old notes', () => ev(`${wait} await App.openNote('old1');return wait(()=>[...document.querySelectorAll('.n-body img')].some(i=>i.naturalWidth===512))`));

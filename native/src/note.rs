@@ -14,7 +14,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 #[derive(Default)]
 pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, /// text box, from the top of the page
     pub x: f32, pub y: f32, w: f32, h: f32, /// box of the whole block (background, cell)
-    pub area: R, number: usize }
+    pub area: R, number: usize, /// whether `h` is measured or guessed already
+    known: bool }
 
 pub struct Open {
     pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
@@ -23,7 +24,14 @@ pub struct Open {
     width: f32, size: f32, weight: u16, line: f32, count: (usize, usize),
     /// changed since the last save, and whether that save failed
     pub touched: bool, pub failed: bool,
+    /// set when the tab shows a text file instead of a note
+    pub file: Option<File>,
 }
+#[derive(Default)]
+pub struct File { pub path: String, pub name: String, pub eol: String, pub encoding: String, pub dir: Option<bool>, /// what the file holds, and whether the text differs from it
+    pub saved: u64, pub dirty: bool, pub wrap: bool, /// how far lines that are not wrapped are moved to the side, and how far they can be
+    pub side: f32, pub most: (f32, f32), /// lines and letters
+    pub size: usize }
 
 impl Open {
     pub fn new(note: Value, settings: &Value, g: &Gfx, store: &crate::store::Store) -> Open {
@@ -33,7 +41,16 @@ impl Open {
         title.go(0, false);
         let mut o = Open {
             title, mine: vec![], zoom: 1., size: 16., weight: 400, line: 1.7,
-            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., touched: false, failed: false,
+            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., touched: false, failed: false, file: None,
+        };
+        o.measure(settings);
+        o
+    }
+    pub fn text_file(text: &str, file: File, settings: &Value) -> Open {
+        let doc = Doc::from_text(text);
+        let mut o = Open {
+            title: Field::default(), mine: vec![], zoom: 1., size: 16., weight: 400, line: 1.6, lines: doc.paras.iter().map(|_| Line::default()).collect(), count: (0, 0), note: Value::Null, scroll: 0., content_h: 0., goal_x: None, width: 0., touched: false, failed: false,
+            file: Some(File { saved: doc.text_hash(), size: letters(&doc), ..file }), doc,
         };
         o.measure(settings);
         o
@@ -45,15 +62,53 @@ impl Open {
     pub fn measure(&mut self, settings: &Value) {
         self.size = self.pick(settings, "size", "fontSize", 16.) as f32 * self.zoom;
         self.weight = self.pick(settings, "weight", "fontWeight", 400.) as u16;
-        self.line = settings["lineHeight"].as_f64().unwrap_or(1.7) as f32;
+        self.line = if self.file.is_some() { 1.6 } else { settings["lineHeight"].as_f64().unwrap_or(1.7) as f32 };
+        if let Some(f) = &mut self.file { f.wrap = settings["wordWrap"] != false; f.side = 0.; }
         self.drop_layouts();
     }
     pub fn set(&mut self, k: &'static str, v: Value) { self.note[k] = v; if !self.mine.contains(&k) { self.mine.push(k); } }
     /// Nothing written yet, not even a title.
-    pub fn empty(&self) -> bool { self.title.str().trim().is_empty() && self.bare() }
+    pub fn empty(&self) -> bool { self.file.is_none() && self.title.str().trim().is_empty() && self.bare() }
     pub fn bare(&self) -> bool { self.doc.paras.iter().all(|p| !matches!(p.kind, Kind::Image(_)) && p.text.iter().all(|c| char::from_u32(*c as u32).is_some_and(char::is_whitespace))) }
     pub fn font(&self, settings: &Value) -> String { let f = s(&self.note["font"], "family"); if f.is_empty() { s(settings, "fontFamily") } else { f }.into() }
-    pub fn drop_layouts(&mut self) { self.lines.iter_mut().for_each(|l| l.layout = None); }
+    pub fn drop_layouts(&mut self) { self.lines.iter_mut().for_each(|l| { l.layout = None; l.known = false; }); }
+    /// Moves lines that are not wrapped to the side.
+    pub fn slide(&mut self, by: f32) { if let Some(f) = &mut self.file { f.side = (f.side + by).clamp(f.most.0, f.most.1); } }
+    /// Brings the caret of a long line into view.
+    pub fn slide_to_caret(&mut self, x: f32, w: f32) {
+        let cx = self.caret().0;
+        let Some(f) = &mut self.file else { return };
+        let at = cx + f.side - x; // as if nothing were moved
+        f.side = if at >= 0. && at <= w { 0. } else if at - f.side < 0. { at - 20. } else if at - f.side > w { at - w + 20. } else { f.side };
+    }
+    /// Lines of a text file. Only those near the window are laid out, so a long file costs little memory.
+    fn arrange_file(&mut self, g: &Gfx, c: &Theme, x: f32, top: f32, w: f32, ar: bool, view: f32) {
+        if self.width != w { self.width = w; self.drop_layouts(); }
+        let f = self.file.as_ref().unwrap();
+        let (wrap, side, dir) = (f.wrap, if f.wrap { 0. } else { f.side }, f.dir);
+        let (mut y, mut before, one) = (top, ar, self.size * self.line);
+        let (near, far) = (self.scroll - view, self.scroll + 2. * view);
+        let mut most = (0f32, 0f32);
+        for i in 0..self.doc.paras.len() {
+            let p = &self.doc.paras[i];
+            let rtl = dir.or_else(|| direction(&p.text)).unwrap_or(before);
+            before = rtl;
+            if !self.lines[i].known { self.lines[i].h = if wrap { (p.text.len() as f32 * self.size * 0.5 / w).ceil().max(1.) * one } else { one }; self.lines[i].known = true; }
+            if y + self.lines[i].h >= near && y <= far {
+                let fresh = self.lines[i].layout.is_none() || self.lines[i].rtl != rtl;
+                self.shape(g, c, i, w, rtl, false);
+                let l = &mut self.lines[i];
+                if let (Some(t), true) = (&l.layout, fresh) { unsafe { if !wrap { let _ = t.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); } let _ = t.SetIncrementalTabStop(self.size * 1.1); } l.h = if wrap { measure(t).1.max(one) } else { one }; }
+                if let (Some(t), false) = (&l.layout, wrap) { let over = (measure(t).0 - w + 20.).max(0.); if over > 20. { if rtl { most.0 = most.0.min(-over) } else { most.1 = most.1.max(over) } } }
+            } else { self.lines[i].layout = None; self.lines[i].rtl = rtl; }
+            let l = &mut self.lines[i];
+            (l.x, l.y) = (x - side, y);
+            l.area = r(x, y, w, l.h);
+            y += l.h;
+        }
+        self.content_h = y;
+        if let Some(f) = &mut self.file { f.most = (most.0.min(f.side), most.1.max(f.side)); }
+    }
     fn scale(k: Kind) -> f32 { match k { Kind::H1 => 1.6, Kind::H2 => 1.3, Kind::H3 => 1.1, Kind::Pre => 0.88, _ => 1. } }
 
     /// Lays out changed paragraphs and places every block, like the page's CSS. `x`, `w`: the text column.
@@ -238,12 +293,13 @@ impl Open {
         self.goal_x = None;
         if was + new == 0 { return }
         self.lines.splice(at..at + was, (0..new).map(|_| Line::default()));
+        if let Some(f) = &mut self.file { f.dirty = self.doc.text_hash() != f.saved; f.size = letters(&self.doc); return }
         self.count = self.doc.count();
         self.touched = true;
     }
     /// Writes the note to its file. Another program may have changed that file meanwhile: then this text goes to a copy.
     pub fn save(&mut self, store: &mut crate::store::Store, ar: bool) -> Result<(), String> {
-        if !self.touched && self.mine.is_empty() { return Ok(()) }
+        if self.file.is_some() || !self.touched && self.mine.is_empty() { return Ok(()) }
         let mut n = self.note.clone();
         n["html"] = self.doc.to_html().into();
         n["text"] = self.doc.saved_text().into();
@@ -272,6 +328,8 @@ impl Open {
     pub fn words(&self) -> (usize, usize) { let n = self.title.str(); (self.count.0 + n.split_whitespace().count(), self.count.1 + n.encode_utf16().count()) }
 }
 
+fn letters(d: &Doc) -> usize { d.paras.iter().map(|p| p.text.len() + 1).sum::<usize>() - 1 }
+
 impl App {
     /// The text column (x, width) and the scroll bar's room.
     fn column(&self, q: R, scrolls: bool) -> (R, f32, f32) {
@@ -291,7 +349,19 @@ impl App {
         let th = o.size * 1.75 * o.line + 8.;
         (cover, cover + pad + row, title, title + th + 2. + 24.4 + 18.)
     }
+    /// The column of a text file: x, width.
+    fn file_column(&self, q: R, scrolls: bool) -> (f32, f32) { let bar = if scrolls { 12. } else { 0. }; (q.x + 20. + if self.ar { bar } else { 0. }, (q.w - 40. - bar).max(40.)) }
     pub fn arrange_note(&self, o: &mut Open, q: R) {
+        if o.file.is_some() {
+            let scrolls = o.content_h > q.h;
+            for scrolls in [scrolls, !scrolls] {
+                let (x, w) = self.file_column(q, scrolls);
+                o.arrange_file(&self.g, &self.c, x, 14., w, self.ar, q.h);
+                o.content_h = (o.content_h + 40.).max(q.h);
+                if (o.content_h > q.h) == scrolls { break }
+            }
+            return;
+        }
         let c = self.c.on_paper(s(&o.note, "paper"));
         let top = self.head(o).3;
         let scrolls = o.content_h > q.h;
@@ -304,7 +374,22 @@ impl App {
         }
     }
 
+    /// Moves a long line of a text file so that its caret can be seen.
+    pub fn slide_file(&self, o: &mut Open, q: R) {
+        if o.file.is_none() { return }
+        let (x, w) = self.file_column(q, o.content_h > q.h);
+        o.slide_to_caret(x, w);
+        self.arrange_note(o, q);
+    }
     pub fn paint_note(&self, o: &Open, q: R) {
+        if o.file.is_some() {
+            self.g.clip(q);
+            let old = self.clip.replace(q);
+            self.paint_text(o, &self.c, q, q.y - self.whole(o.scroll));
+            self.g.unclip();
+            self.clip.set(old);
+            return self.scrollbar(q, o.scroll, o.content_h);
+        }
         let (g, ar, note) = (&self.g, self.ar, &o.note);
         let paper = s(note, "paper");
         let c = self.c.on_paper(paper);
@@ -420,7 +505,7 @@ impl App {
         let em = o.size;
         let (a, z) = o.doc.selection();
         let shift = |b: R| R { y: b.y + oy, ..b };
-        if o.doc.paras.len() == 1 && o.doc.paras[0].text.is_empty() {
+        if o.file.is_none() && o.doc.paras.len() == 1 && o.doc.paras[0].text.is_empty() {
             let l = &o.lines[0];
             g.text(t("body", self.ar), Face::Note, em, 400, c.text3, r(l.x, l.y + oy, l.w, l.h), self.start());
         }

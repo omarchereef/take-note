@@ -379,7 +379,7 @@ impl App {
         b
     }
     /// The box that selects a card, shown while the mouse is on it.
-    fn select_box(&self, b: R, k: f32, key: String) {
+    fn check_box(&self, b: R, k: f32, key: String) {
         let (g, c) = (&self.g, &self.c);
         let on = self.sel.contains(&key);
         let k = if self.sel.is_empty() { k } else { 1. };
@@ -431,7 +431,7 @@ impl App {
         g.text(f, Face::Ui, 14., 600, c.text, self.at(b, 69., ty, room, 19.), self.own(f));
         g.text(&count_text(self.count_in(f), ar), Face::Ui, 12., 400, c.text3, self.at(b, 69., ty + 21., room, 16.), self.start());
         self.edge(b, 8., mix(c.stroke, c.stroke_strong, k), &format!("f:{f}"));
-        self.select_box(self.at(b, 9., 9., 22., 22.), k, format!("f:{f}"));
+        self.check_box(self.at(b, 9., 9., 22., 22.), k, format!("f:{f}"));
     }
     /// The border of a card, or the ring around a chosen one.
     fn edge(&self, b: R, radius: f32, c: crate::gfx::Color, key: &str) { if self.sel.iter().any(|x| x == key) { self.g.border(b, radius, 2., self.c.accent) } else { self.g.border(b, radius, 1., c) } }
@@ -453,7 +453,7 @@ impl App {
         if art.is_empty() || !icon.is_empty() && fallback == "note" { g.fill_round(i, 6., c.hover); }
         else { self.art(art, i, [6.; 4]); }
         if !icon.is_empty() { g.emoji(icon, 18., i) } else if art.is_empty() { g.icon(fallback, i.inset(8.), c.text) }
-        self.select_box(self.at(b, b.w - 33., 17., 22., 22.), self.motion.ease(&format!("row {key}"), hot as u8 as f32, 120.), key.into());
+        self.check_box(self.at(b, b.w - 33., 17., 22., 22.), self.motion.ease(&format!("row {key}"), hot as u8 as f32, 120.), key.into());
     }
 
     pub fn display_title(&self, n: &Value) -> String {
@@ -547,6 +547,6 @@ impl App {
         }
         let key = format!("n:{}", s(n, "id"));
         self.edge(b, 8., mix(c.stroke, c.stroke_strong, k), &key);
-        self.select_box(self.at(b, 9., 9., 22., 22.), k, key);
+        self.check_box(self.at(b, 9., 9., 22., 22.), k, key);
     }
 }

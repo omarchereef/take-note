@@ -7,6 +7,7 @@ use crate::{
     gfx::{fade, r, rgb, Align, Face, Gfx, R},
     library::s,
     look::{t, Theme, DARK, LIGHT},
+    pages::{self, CHANGED},
     motion::{Glide, Motion},
     note::Open,
     over::{Dialog, Finding, From, Pop, Popup, Spot, Target, Toast},
@@ -20,7 +21,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT}},
         System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, Threading::{GetCurrentProcess, GetProcessTimes}},
-        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, ShellExecuteW, HDROP}, WindowsAndMessaging::*},
     },
 };
 
@@ -31,7 +32,7 @@ const SAVE: usize = 2;
 /// timers of the message at the bottom and of the button names
 const TOAST: usize = 3;
 const TIP: usize = 4;
-const LOGO: &[u8] = include_bytes!("../../renderer/icon.png");
+pub const LOGO: &[u8] = include_bytes!("../../renderer/icon.png");
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Filter { All, Pinned, Folder(String), Group(String), Trash }
@@ -48,6 +49,7 @@ pub enum Act {
     New, NewIn(String), Pin(Vec<String>, bool), Paint(String, &'static str), Move(Vec<String>, String), AskMove(Vec<String>), MoveNew(Vec<String>), Duplicate(String), Restore(Vec<String>), Trash(Vec<String>), AskForever(Vec<String>), Forever(Vec<String>), AskEmpty, Empty,
     BulkDelete, DropBoth(Vec<String>, Vec<String>), AskDropFolders(Vec<String>), DropFolders(Vec<String>), AskFolder(String), MakeFolder(String), AskFolderName(String), RenameFolder(String), AskGroup, MakeGroup, AskGroupFor(Vec<String>), GroupNew(Vec<String>), SetGroup(Vec<String>, String),
     AskGroupName(String), RenameGroup(String), AskDropGroup(String), DropGroup(String), SetIcon(Target, &'static str), SetCover(Target, String), OwnCover(Target), CoverMove, CoverDrag, CoverSave, CoverCancel, Sort(&'static str), Flip(&'static str), Select(String), Unselect, Reveal(String), RevealFolder(String),
+    Settings, Choose(&'static str), Set(&'static str, Value), PickDir, UseDir(String, bool), Update, NewText, NewTab, OpenFile, SaveFile(usize, bool, bool), Forget(usize), RevealFile(String),
     Save, SaveTnote(String, String), SaveTxt,
     // the text
     Undo(bool), All, Cut, Copy, Paste(bool), Date, Dir(Option<bool>), Mark(Mark), Ink(&'static str), Marker(&'static str), Kind(Kind), List(Kind), Table(Op), NewTable, Rule, Callout, Images, ImageSize(f32), ImageDelete, Slash(usize), Font(String), Weight(u16), Size(u16), SetPaper(&'static str), SetPattern(&'static str), OwnPaper, Zoom(i8),
@@ -68,6 +70,8 @@ pub struct App {
     pub popup: Option<Popup>, pub dialog: Option<Dialog>, pub toast: Option<Toast>, pub tip: Option<(R, &'static str)>, pub finding: Option<Finding>, pub last_find: Field, pub slash: Option<(Pos, usize, u32)>, pub covers: RefCell<Vec<R>>, pub from: From, pub ids: u32, pub answer: String, pub job: Option<Job>,
     // fields and what is chosen
     pub focus: Focus, pub search: Field, pub spots: RefCell<Vec<Spot>>, pub sel: Vec<String>, pub last_sel: Option<String>, pub bulk_id: u32, pub ink: &'static str, pub marker: &'static str, pub moving_cover: Option<String>,
+    // the settings page, the tab under it, where the library stood; what the session file holds; the turn of the folder watcher
+    pub in_settings: bool, pub back: Option<usize>, pub lib_scroll: f32, pub session: Value, pub watcher: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub caret_on: bool, high: u16, painted: bool,
     pub motion: Motion, glide: Option<Glide>,
     /// the part of the window that scrolls, whether something moves in it, whether it is painted alone, and whether the rest is out of date
@@ -78,15 +82,13 @@ thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 impl App {
     fn new(g: Gfx, store: Store) -> App {
         let settings = store.settings();
-        let system_dark = || { let mut v = 1u32; let mut n = 4u32; unsafe { let _ = windows::Win32::System::Registry::RegGetValueW(windows::Win32::System::Registry::HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), windows::Win32::System::Registry::RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)); } v == 0 };
-        let dark = match s(&settings, "theme") { "dark" => true, "light" => false, _ => system_dark() };
-        let ar = match s(&settings, "uiLanguage") { "ar" => true, "en" => false, _ => (unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff) == 1 };
+        let (dark, ar) = (pages::is_dark(&settings), pages::is_arabic(&settings));
         let mut a = App {
             g, store, settings, notes: vec![], trash: vec![], folders: vec![], folder_meta: Value::Null, groups: vec![], collapsed: HashSet::new(), filter: Filter::All, ar, dark, c: if dark { DARK } else { LIGHT },
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), drag: Drag::None, pressed: None, clicks: (0, 0, (0., 0.)), combo: None, carried: None,
             popup: None, dialog: None, toast: None, tip: None, finding: None, last_find: Field::default(), slash: None, covers: RefCell::default(), from: From::Point(0., 0.), ids: 0, answer: String::new(), job: None,
-            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, caret_on: true, high: 0, painted: false,
+            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
             motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
@@ -144,6 +146,7 @@ impl App {
             let font = if self.g.size().0 <= 1180. { 120. } else { 150. };
             vec![(0, menu("file") + menu("edit") + menu("view") + 4.), (1, sep), (2, font + 168.), (1, sep), (3, 202.), (1, sep), (4, 134.), (1, sep), (5, 100.), (1, sep), (6, 100.), (9, 0.), (10, support + 102.)]
         };
+        let items = if self.is_file() { let f = if self.g.size().0 <= 1180. { 120. } else { 150. }; vec![items[0], (1, sep), (2, f + 168.), (1, sep), (5, 100.), (9, 0.), (10, support + 68.)] } else { items };
         let mut lines: Vec<Vec<(usize, f32)>> = vec![vec![]];
         let mut used = 0.;
         for i in items {
@@ -192,7 +195,7 @@ impl App {
         if alone { self.hits.borrow_mut().retain(|k| !page.holds(k.0)); self.g.fill(page, self.c.layer); }
         else { self.hits.borrow_mut().clear(); self.g.fill(r(0., 0., w, h), self.c.layer); }
         self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - self.view_h.get()).max(0.)));
-        match self.active { Some(i) => { self.page.set(v); self.paint_note(&self.tabs[i], v); self.page_busy.set(self.motion.busy.replace(false)); } None => self.paint_library(v) }
+        if self.active.is_none() && self.in_settings { self.paint_settings(v) } else { match self.active { Some(i) => { self.page.set(v); self.paint_note(&self.tabs[i], v); self.page_busy.set(self.motion.busy.replace(false)); } None => self.paint_library(v) } }
         if !alone { self.paint_title(w); self.paint_commands(w); }
         if v.y + v.h < h && !alone { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         self.mouse.set(mouse);
@@ -237,7 +240,7 @@ impl App {
         let faded = |k: [f32; 4]| [k[0], k[1], k[2], 0.85];
         let home = t("notes", ar);
         let tw = g.width(home, 12.5, 400);
-        let ink = tab(44., tw + 52., self.active.is_none(), Act::Home);
+        let ink = tab(44., tw + 52., self.active.is_none() && !self.in_settings, Act::Home);
         g.icon("notebook", r(58., 15., 16., 16.), faded(ink));
         g.text(home, Face::Ui, 12.5, 400, ink, r(82., 15., tw + 2., 16.), Align::Left);
         let mut x = 44. + tw + 52.;
@@ -250,16 +253,21 @@ impl App {
             for (i, title) in titles.iter().enumerate() {
                 x += 2.;
                 let ink = tab(x, each, self.active == Some(i), Act::Tab(i));
-                g.icon("note", r(x + 12., 15., 16., 16.), faded(ink));
+                let file = self.tabs[i].file.as_ref();
+                g.icon(if file.is_some() { "document_text" } else { "note" }, r(x + 12., 15., 16., 16.), faded(ink));
                 g.text(title, Face::Ui, 12.5, 400, ink, r(x + 36., 15., each - 73., 16.), self.own(title));
                 let b = r(x + each - 30., 11., 24., 24.);
-                if self.hot(b, Act::Close(i)) { g.fill_round(b, 4., c.hover); }
-                g.icon("dismiss", b.inset(6.), [ink[0], ink[1], ink[2], 0.8]);
+                let hot = self.hot(b, Act::Close(i));
+                // a dot instead of the cross while the file is not saved
+                if file.is_some_and(|f| f.dirty) && !hot && !r(x, 6., each, 34.).has(self.mouse.get()) { g.circle(b.x + 12., b.y + 12., 4., c.text2); } else {
+                    if hot { g.fill_round(b, 4., c.hover); }
+                    g.icon("dismiss", b.inset(6.), [ink[0], ink[1], ink[2], 0.8]);
+                }
                 x += each;
             }
         }
         let b = r(x + 4., 6., 36., 32.);
-        if self.hot(b, Act::New) { g.fill_round(b, 6., c.hover); }
+        if self.hot(b, Act::NewTab) { g.fill_round(b, 6., c.hover); }
         g.icon("add", r(b.x + 10., 14., 16., 16.), c.text);
         // window buttons
         for (i, act) in [Act::Min, Act::Max, Act::Quit].into_iter().enumerate() {
@@ -313,19 +321,7 @@ impl App {
                         let mut sx = x;
                         for (label, sw, id) in [(if font == "TN Plex Arabic" { t("plex", ar).to_string() } else { font }, iw - 168., Act::FontMenu), (weight.to_string(), 100., Act::WeightMenu), (pick("size", "fontSize").to_string(), 64., Act::SizeMenu)] {
                             let b = self.at(bar, sx, y + 1., sw, 30.);
-                            self.hot(b, id);
-                            g.fill_round(b, 4., c.layer2);
-                            g.border(b, 4., 1., c.stroke);
-                            g.fill(r(b.x + 3., b.y + 29., b.w - 6., 1.), c.stroke_strong);
-                            // long names are cut at the arrow, on the end side
-                            let q = self.at(b, 11., 0., sw - 32., 30.);
-                            g.clip(q);
-                            let fw = g.width(&label, 13., 400) + 2.;
-                            g.text(&label, Face::Ui, 13., 400, c.text, self.at(b, 11., 0., fw.max(q.w), 30.), self.start());
-                            g.unclip();
-                            let a = self.at(b, sw - 17., 11., 10., 8.);
-                            let (ax, ay) = (a.x, a.y);
-                            g.line((ax + 1.5, ay + 2.2), (ax + 5., ay + 5.7), 1.8, c.text); g.line((ax + 5., ay + 5.7), (ax + 8.5, ay + 2.2), 1.8, c.text);
+                            self.select_box(b, &label, id);
                             sx += sw + 2.;
                         }
                     }
@@ -343,20 +339,20 @@ impl App {
                         let p = &o.doc.paras[o.doc.caret.p];
                         let set = match kind {
                             4 => vec![("text_font_size", false, Act::HeadingMenu), ("text_bullet_list_ltr", p.kind == Kind::Bullet, Act::List(Kind::Bullet)), ("text_number_list_ltr", p.kind == Kind::Number, Act::List(Kind::Number)), ("task_list_ltr", matches!(p.kind, Kind::Check(_)), Act::List(Kind::Check(false)))],
-                            5 => vec![("text_paragraph_direction", p.forced.is_none(), Act::Dir(None)), ("text_paragraph_direction_left", p.forced == Some(true), Act::Dir(Some(true))), ("text_paragraph_direction_right", p.forced == Some(false), Act::Dir(Some(false)))],
+                            5 => vec![("text_paragraph_direction", o.dir().is_none(), Act::Dir(None)), ("text_paragraph_direction_left", o.dir() == Some(true), Act::Dir(Some(true))), ("text_paragraph_direction_right", o.dir() == Some(false), Act::Dir(Some(false)))],
                             _ => vec![("image", false, Act::Images), ("inking_tool", false, Act::Inert("sketch")), ("paint_brush", false, Act::Paper)],
                         };
                         for (i, (k, on, act)) in set.into_iter().enumerate() { button(x + i as f32 * 34., y, k, on, act); }
                     }
                     10 => {
                         let mut x = w - 8. - iw;
-                        if let Some(o) = self.active.map(|i| &self.tabs[i]) { let on = o.note["pinned"] == true; button(x, y, "search", false, Act::Find(false)); button(x + 34., y, "pin", on, Act::Pin(vec![o.text("id").into()], !on)); x += 68.; }
-                        let sw = iw - 34. - if self.active.is_some() { 68. } else { 0. };
+                        if let Some(o) = self.active.map(|i| &self.tabs[i]) { let on = o.note["pinned"] == true; button(x, y, "search", false, Act::Find(false)); x += 34.; if o.file.is_none() { button(x, y, "pin", on, Act::Pin(vec![o.text("id").into()], !on)); x += 34.; } }
+                        let sw = iw - 34. - if self.is_file() { 34. } else if self.active.is_some() { 68. } else { 0. };
                         let b = self.at(bar, x, y, sw, 32.);
                         if self.hot(b, Act::Support) { g.fill_round(b, 4., crate::gfx::rgba(0xe8557a, 0.1)); }
                         g.icon("heart_filled", self.at(b, 10., 8., 16., 16.), rgb(0xe8557a));
                         if sw > 36. { g.text(t("support", ar), Face::Ui, 13., 600, rgb(0xe8557a), self.at(b, 32., 0., sw - 41., 32.), self.start()); }
-                        button(x + sw + 2., y, "settings", false, Act::Inert("settings"));
+                        button(x + sw + 2., y, "settings", self.in_settings, Act::Settings);
                     }
                     _ => {}
                 }
@@ -371,14 +367,22 @@ impl App {
         g.fill(r(q.x, q.y, q.w, 1.), c.stroke);
         let put = |x: &mut f32, s: &str| { let w = g.width(s, 12., 400); g.text(s, Face::Ui, 12., 400, c.text2, self.at(q, *x, 1., w + 1., 27.), self.start()); *x += w + 18.; };
         let mut x = 14.;
-        let Some(o) = self.active.map(|i| &self.tabs[i]) else { return put(&mut x, &format!("{} {}", self.notes.len(), t("notes", ar))) };
-        let (words, chars) = o.words();
-        put(&mut x, &format!("{words} {}", t("words", ar)));
-        put(&mut x, &format!("{chars} {}", t("chars", ar)));
-        let (zoom, dir) = (format!("\u{200e}{}%\u{200e}", (o.zoom * 100.).round()), match o.doc.paras[o.doc.caret.p].forced { None => "Auto", Some(true) => "RTL", _ => "LTR" });
-        let right = [t(if o.failed { "saveError" } else if o.touched { "saving" } else { "saved" }, ar), &if ar { zoom.clone() } else { dir.to_string() }, &if ar { dir.to_string() } else { zoom.clone() }];
+        let Some(o) = self.active.map(|i| &self.tabs[i]) else { if !self.in_settings { put(&mut x, &format!("{} {}", self.notes.len(), t("notes", ar))); } return };
+        if let Some(f) = &o.file {
+            let (l, k) = self.caret_line(o);
+            put(&mut x, &format!("{} {l}, {} {k}", t("ln", ar), t("col", ar)));
+            put(&mut x, &format!("{} {}", f.size, t("chars", ar)));
+        } else {
+            let (words, chars) = o.words();
+            put(&mut x, &format!("{words} {}", t("words", ar)));
+            put(&mut x, &format!("{chars} {}", t("chars", ar)));
+        }
+        let (zoom, dir) = (format!("\u{200e}{}%\u{200e}", (o.zoom * 100.).round()), match o.dir() { None => "Auto", Some(true) => "RTL", _ => "LTR" });
+        let mut right = vec![dir.to_string(), zoom];
+        if ar { right.reverse(); }
+        match &o.file { Some(f) => right.extend([if f.eol == "LF" { "Unix (LF)" } else { "Windows (CRLF)" }.into(), f.encoding.clone()]), None => right.insert(0, t(if o.failed { "saveError" } else if o.touched { "saving" } else { "saved" }, ar).into()) }
         let mut x = q.w - 14. - right.iter().map(|s| g.width(s, 12., 400) + 18.).sum::<f32>();
-        for s in right { put(&mut x, s); }
+        for s in &right { put(&mut x, s); }
     }
 
     // ---------- actions ----------
@@ -389,13 +393,17 @@ impl App {
         self.tabs.push(o);
         self.activate(Some(self.tabs.len() - 1));
     }
-    fn activate(&mut self, i: Option<usize>) {
+    pub fn activate(&mut self, i: Option<usize>) {
         self.stop();
         self.save_all();
         if self.active != i { self.finding = None; self.moving_cover = None; }
         self.slash = None;
+        // what is not on the screen needs no layouts
+        if let Some(k) = self.active.filter(|k| Some(*k) != i && *k < self.tabs.len()) { self.tabs[k].drop_layouts(); }
+        if self.in_settings { self.in_settings = false; self.scroll.set(self.lib_scroll); }
         self.active = i;
         self.sel.clear();
+        if self.painted { self.save_soon(); }
         if let Some(i) = i { self.use_font(); let o = &self.tabs[i]; self.set_focus(if o.empty() { Focus::Title } else { Focus::Body }); } else { self.set_focus(Focus::Body); self.refresh(); }
         self.redraw();
     }
@@ -419,6 +427,8 @@ impl App {
     /// Closes a tab without a question.
     pub fn drop_tab(&mut self, i: usize) {
         self.tabs.remove(i);
+        self.save_soon();
+        self.back = None;
         let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) });
         if self.active == Some(i) || next.is_none() { self.active = None; self.activate(next); } else { self.active = next; }
     }
@@ -428,8 +438,10 @@ impl App {
         let h = self.g.hwnd;
         match act {
             Act::Home => self.activate(None),
+            Act::Tab(i) if self.in_settings && self.back == Some(i) => self.show_settings(),
             Act::Tab(i) => self.activate(Some(i)),
             Act::Close(i) => {
+                if !self.may_close(i) { return self.redraw() }
                 if self.tabs[i].touched && !self.save_all() && !self.lose() { return self.redraw() }
                 // a new note that stayed empty is not kept
                 if self.tabs[i].empty() { let id = s(&self.tabs[i].note, "id").to_string(); let _ = self.store.delete_forever(&id); }
@@ -471,7 +483,7 @@ impl App {
     fn under(&self, p: (f32, f32)) -> Option<(R, Act)> { self.hits.borrow().iter().rev().find(|h| h.0.has(p)).cloned() }
 
     /// Place of the mouse in the open text.
-    fn text_under(&self, p: (f32, f32)) -> Option<Pos> { let v = self.view(); self.active.map(|i| self.tabs[i].hit(p.0, p.1 - v.y + self.tabs[i].scroll)) }
+    pub fn text_under(&self, p: (f32, f32)) -> Option<Pos> { let v = self.view(); self.active.map(|i| self.tabs[i].hit(p.0, p.1 - v.y + self.tabs[i].scroll)) }
     fn field_under(&self, who: Focus, p: (f32, f32)) -> usize {
         let spots = self.spots.borrow();
         let Some(k) = spots.iter().find(|k| k.who == who) else { return 0 };
@@ -635,6 +647,7 @@ impl App {
         let v = self.view();
         let mut o = self.tabs.remove(i);
         self.arrange_note(&mut o, v);
+        self.slide_file(&mut o, v);
         let (_, y, h) = o.caret();
         if y < o.scroll + 8. { o.scroll = (y - 8.).max(0.) } else if y + h > o.scroll + v.h - 8. { o.scroll = y + h - v.h + 8. }
         self.tabs.insert(i, o);
@@ -691,7 +704,8 @@ impl App {
         let open = self.active;
         if !ctrl { return match vk { VK_F5 if open.is_some() => Some(Act::Date), VK_F3 if open.is_some() => Some(Act::FindGo(!shift)), _ => None } }
         Some(match vk {
-            VK_N | VK_T if !shift => Act::New,
+            VK_N => if shift { Act::NewText } else { Act::New }, VK_T => Act::NewTab, VK_O => Act::OpenFile, VK_OEM_COMMA => Act::Settings,
+            VK_S if shift && self.is_file() => Act::SaveFile(open?, true, false),
             VK_S if shift => { let o = &self.tabs[open?]; Act::SaveTnote(o.text("id").into(), o.name(self.ar)) }
             VK_S if open.is_some() => Act::Save,
             VK_W => Act::Close(open?), VK_F => Act::Find(false), VK_H if open.is_some() => Act::Find(true),
@@ -747,23 +761,25 @@ impl App {
         }
         if let Some(a) = self.shortcut_of(vk, ctrl, shift) { self.from = From::Box(r(self.g.size().0 / 2., 60., 0., 0.)); return self.run(a) }
         if vk == VK_ESCAPE && self.finding.is_some() { return self.run(Act::FindClose) }
+        if vk == VK_ESCAPE && self.in_settings { return self.show_settings() }
         if self.field_key(vk, ctrl, shift) || self.focus != Focus::Body { return }
         let page = self.window() - 40.;
         let Some(n) = self.active else {
-            match vk { VK_NEXT => self.scroll_by(page), VK_PRIOR => self.scroll_by(-page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), VK_ESCAPE => { self.sel.clear(); self.redraw() } VK_DELETE if !self.sel.is_empty() => self.run(Act::BulkDelete), _ => {} }
+            match vk { VK_NEXT => self.scroll_by(page), VK_PRIOR => self.scroll_by(-page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), VK_ESCAPE => { self.sel.clear(); self.redraw() } VK_DELETE if !self.sel.is_empty() && !self.in_settings => self.run(Act::BulkDelete), _ => {} }
             return;
         };
         let o = &mut self.tabs[n];
+        let file = o.file.is_some();
         let caret = o.doc.caret;
         match vk {
             VK_LEFT | VK_RIGHT => {
-                let rtl = o.doc.paras[caret.p].forced.or(direction(&o.doc.paras[caret.p].text)).unwrap_or(self.ar);
+                let rtl = o.rtl(caret.p);
                 let on = (vk == VK_RIGHT) != rtl;
                 let (a, b) = o.doc.selection();
                 let to = if a != b && !shift { if on { b } else { a } } else if ctrl { o.doc.jump(on) } else { o.step(on) };
                 self.go(to, shift)
             }
-            VK_UP if !shift && o.caret().1 <= o.lines[0].y + 1. => self.set_focus(Focus::Title),
+            VK_UP if !file && !shift && o.caret().1 <= o.lines[0].y + 1. => self.set_focus(Focus::Title),
             VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
                 let (x, y, h) = o.caret();
                 let x = o.goal_x.unwrap_or(x);
@@ -785,12 +801,12 @@ impl App {
                 self.edit(|d| d.erase(on, to));
                 self.follow_slash("");
             }
-            VK_RETURN => { self.slash = None; self.edit(|d| d.enter(shift)) }
+            VK_RETURN => { self.slash = None; self.edit(|d| d.enter(shift && !file)) }
             VK_TAB => {
                 let p = &o.doc.paras[caret.p];
                 if p.kind.list() { self.edit(|d| d.indent(if shift { -1 } else { 1 })) }
                 else if p.cell.is_some() { self.edit(|d| d.next_cell(shift)) }
-                else if !shift { self.edit(|d| d.type_in("\t")) }
+                else if !shift || file { self.edit(|d| d.type_in("\t")) }
             }
             _ => {}
         }
@@ -802,7 +818,7 @@ fn tip_of(a: &Act) -> Option<&'static str> {
     Some(match a {
         Act::Mark(Mark::Bold) => "bold", Act::Mark(Mark::Italic) => "italic", Act::Mark(Mark::Underline) => "underline", Act::Mark(Mark::Strike) => "strike", Act::Palette(false) => "textColor", Act::Palette(true) => "highlight",
         Act::HeadingMenu => "heading", Act::List(Kind::Bullet) => "bullets", Act::List(Kind::Number) => "numbers", Act::List(_) => "checklist", Act::Dir(None) => "dirAuto", Act::Dir(Some(true)) => "dirRtl", Act::Dir(_) => "dirLtr",
-        Act::Images => "insertImage", Act::Inert("sketch") => "sketch", Act::Paper => "paperStyle", Act::Find(_) => "find", Act::Pin(_, on) => if *on { "pin" } else { "unpin" }, Act::Support => "supportTitle", Act::Inert("settings") => "settings", Act::New => "newNoteTip",
+        Act::Images => "insertImage", Act::Inert("sketch") => "sketch", Act::Paper => "paperStyle", Act::Find(_) => "find", Act::Pin(_, on) => if *on { "pin" } else { "unpin" }, Act::Support => "supportTitle", Act::Settings => "settings", Act::New => "newNoteTip",
         Act::FontMenu => "font", Act::WeightMenu => "weight", Act::SizeMenu => "size", Act::SortMenu => "sort", Act::View("grid") => "gridView", Act::View(_) => "listView", Act::AskGroup => "newGroup", Act::AskFolder(_) => "newFolder", Act::FindMore => "replace", Act::Unselect => "clearSelection", Act::ImageDelete => "delete",
         _ => return None,
     })
@@ -901,8 +917,30 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(p) = &mut a.popup { p.scroll = (p.scroll - n * 96.).clamp(0., p.most.get().max(0.)); return a.redraw() }
                 if a.dialog.is_some() { return }
                 a.slash = None;
-                if wp.0 & 8 != 0 && a.active.is_some() { a.run(Act::Zoom(if n > 0. { 1 } else { -1 })) } else { a.scroll_by(n * -100.) }
+                if wp.0 & 8 != 0 && a.active.is_some() { a.run(Act::Zoom(if n > 0. { 1 } else { -1 })) } else if wp.0 & 4 != 0 && a.is_file() { let i = a.active.unwrap(); a.tabs[i].slide(n * -100.); a.redraw() } else { a.scroll_by(n * -100.) }
             }); }
+            WM_MOUSEHWHEEL => { with(|a| if let Some(i) = a.active { a.tabs[i].slide((wp.0 >> 16) as i16 as f32 / 1.2); a.redraw() }); }
+            CHANGED => { with(|a| a.changed_outside()); }
+            WM_SETTINGCHANGE => { with(|a| if a.dark != pages::is_dark(&a.settings) { a.apply("theme") }); }
+            WM_COPYDATA => {
+                let d = &*(lp.0 as *const COPYDATASTRUCT);
+                if d.dwData == 1 && d.cbData < 1 << 20 {
+                    let s = if d.cbData == 0 { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(d.lpData as *const u16, d.cbData as usize / 2)) };
+                    if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+                    let _ = SetForegroundWindow(h);
+                    with(|a| for f in s.lines() { a.open_path(f); });
+                }
+                return LRESULT(1);
+            }
+            WM_DROPFILES => {
+                let k = HDROP(wp.0 as _);
+                let files = (0..DragQueryFileW(k, u32::MAX, None)).map(|i| { let mut b = vec![0u16; DragQueryFileW(k, i, None) as usize + 1]; DragQueryFileW(k, i, Some(&mut b)); b.pop(); String::from_utf16_lossy(&b) }).collect();
+                let mut p = POINT::default();
+                let _ = DragQueryPoint(k, &mut p);
+                DragFinish(k);
+                let _ = SetForegroundWindow(h);
+                with(|a| a.dropped(files, (p.x as f32 / dpi, p.y as f32 / dpi)));
+            }
             WM_LBUTTONDOWN => { with(|a| a.down(xy)); }
             WM_MOUSEMOVE => {
                 let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 });
@@ -925,7 +963,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     _ => {}
                 });
             }
-            WM_TIMER if wp.0 == SAVE => { with(|a| a.save_all()); }
+            WM_TIMER if wp.0 == SAVE => { with(|a| { a.save_all(); a.save_session(); }); }
             WM_TIMER if wp.0 == TOAST => { with(|a| { let _ = KillTimer(Some(h), TOAST); a.toast = None; a.redraw() }); }
             WM_TIMER if wp.0 == TIP => { with(|a| a.show_tip()); }
             WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
@@ -935,11 +973,19 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_KILLFOCUS => { with(|a| { let _ = KillTimer(Some(h), 1); a.caret_on = false; a.redraw() }); }
             WM_CLOSE => if with(|a| {
                 let ok = a.save_all() || a.lose();
-                if ok { for o in &a.tabs { if o.empty() { let _ = a.store.delete_forever(o.text("id")); } } }
+                if ok {
+                    // text that is in no file is kept for the next start, unless that is turned off
+                    if a.settings["restoreSession"] == false { if let Some(i) = (0..a.tabs.len()).find(|i| !a.may_close(*i)) { let _ = i; return false } }
+                    let was = if a.in_settings { a.back } else { a.active }.map(|i| a.tabs[i].text("id").to_string());
+                    for o in &a.tabs { if o.empty() { let _ = a.store.delete_forever(o.text("id")); } }
+                    if a.tabs.iter().any(|o| o.empty()) { a.tabs.retain(|o| !o.empty()); a.active = was.and_then(|id| a.tabs.iter().position(|o| o.text("id") == id)); a.back = None; }
+                    a.save_bounds();
+                    a.save_session();
+                }
                 ok
             }).unwrap_or(true) { let _ = DestroyWindow(h); },
             // Windows is shutting down
-            WM_QUERYENDSESSION => { with(|a| a.save_all()); return LRESULT(1) }
+            WM_QUERYENDSESSION => { with(|a| { a.save_all(); a.save_session(); }); return LRESULT(1) }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, m, wp, lp),
         }
@@ -953,6 +999,12 @@ pub fn run() -> Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dir = |v: &str| PathBuf::from(std::env::var_os(v).unwrap_or_default());
         let store = Store::open(&dir("APPDATA").join("TakeNote"), &dir("USERPROFILE").join("Documents")).map_err(|e| windows::core::Error::new(E_FAIL, format!("{e:?}")))?;
+        // --open <note id> [scroll], --view list, --scroll <y>; everything else is a file to open
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let arg = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
+        let here = std::env::current_dir().unwrap_or_default();
+        let files: Vec<String> = if args.iter().any(|a| a.starts_with("--")) { vec![] } else { args.iter().map(|a| here.join(a)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).collect() };
+        if args.iter().all(|a| !a.starts_with("--")) && pages::hand_over(&files) { return Ok(()) }
         let inst = GetModuleHandleW(None)?;
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("TakeNoteNative"), ..Default::default() };
         RegisterClassW(&wc);
@@ -967,20 +1019,20 @@ pub fn run() -> Result<()> {
             let _ = SetWindowPos(h, None, n("x", 0) - e, n("y", 0), (n("width", 1180) as f32 * k) as i32 + 2 * e, (n("height", 780) as f32 * k) as i32 + e, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let a = App::new(Gfx::new(h)?, store);
-        let on = windows::core::BOOL(a.dark as i32);
-        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
+        pages::frame_theme(h, a.dark);
         // a frame of one pixel keeps the shadow and the round corners of Windows 11
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         APP.with(|x| *x.borrow_mut() = Some(a));
-        // --open <note id> [scroll], --view list, --scroll <y>
-        let args: Vec<String> = std::env::args().collect();
-        let arg = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
+        DragAcceptFiles(h, true);
         with(|a| {
+            a.start_watch();
+            if args.is_empty() || !files.is_empty() { a.restore_session(); }
+            for f in &files { a.open_path(f); }
             if let Some(id) = arg("--open") { for id in id.split(',') { a.open_note(id); } }
             if arg("--view").is_some() { a.settings["libraryView"] = "list".into(); }
         });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-        let _ = ShowWindow(h, SW_SHOWNORMAL);
+        let _ = ShowWindow(h, if b["maximized"] == true { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         if let Some(y) = arg("--scroll").and_then(|y| y.parse().ok()) { with(|a| { a.paint(); a.scroll_to(y); }); }
         // --paint-test: prints what a frame costs while the library scrolls
         if args.iter().any(|a| a == "--paint-test") {

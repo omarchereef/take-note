@@ -76,6 +76,31 @@ fn css(tag: &str, name: &str) -> Option<String> {
 const BLOCKS: [&str; 10] = ["p", "div", "h1", "h2", "h3", "li", "blockquote", "pre", "td", "th"];
 
 impl Doc {
+    /// Plain text, a paragraph for each line.
+    pub fn from_text(text: &str) -> Doc {
+        let mut d = Doc::from_html("");
+        d.paras = text.split('\n').map(|l| { let text: Vec<u16> = l.encode_utf16().collect(); Para { style: vec![0; text.len()], text, kind: Kind::Text, level: 0, first: false, forced: None, cell: None, block: usize::MAX, from: None, clean: false } }).collect();
+        d
+    }
+    pub fn to_text(&self) -> String {
+        let mut out = String::with_capacity(self.paras.iter().map(|p| p.text.len() + 1).sum());
+        for (i, p) in self.paras.iter().enumerate() { if i > 0 { out.push('\n'); } out.extend(char::decode_utf16(p.text.iter().copied()).map(|c| c.unwrap_or('\u{fffd}'))); }
+        out
+    }
+    /// Tells whether the text is still the one in the file, without keeping a copy of it.
+    pub fn text_hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut add = |c: u16| h = (h ^ c as u64).wrapping_mul(0x100000001b3);
+        for (i, p) in self.paras.iter().enumerate() { if i > 0 { add(10); } p.text.iter().for_each(|c| add(*c)); }
+        h
+    }
+    /// A place counted in letters from the start of the text, and back.
+    pub fn offset(&self, at: Pos) -> usize { self.paras[..at.p].iter().map(|p| p.text.len() + 1).sum::<usize>() + at.i }
+    pub fn at_offset(&self, mut n: usize) -> Pos {
+        for (p, q) in self.paras.iter().enumerate() { if n <= q.text.len() { return Pos { p, i: n } } n -= q.text.len() + 1; }
+        let p = self.paras.len() - 1;
+        Pos { p, i: self.len(p) }
+    }
     pub fn from_html(html: &str) -> Doc {
         let mut d = Doc { html: html.into(), blocks: vec![], paras: vec![], styles: vec![Style::default()], tables: vec![], images: vec![], icons: vec![], caret: Pos::default(), anchor: Pos::default(), pending: None, history: Default::default() };
         let (mut lists, mut inline, mut blocks): (Vec<(Kind, bool)>, Vec<(String, u16)>, Vec<String>) = Default::default();
@@ -499,6 +524,22 @@ mod tests {
         assert_eq!((d.tables[0].cols, d.icons[0].as_str(), d.images[0].src.as_str()), (2, "🔥", "tnasset://n/x.png"));
         let s = &d.styles[d.paras[6].style[0] as usize];
         assert_eq!((s.color, s.size), (Some([1., 0., 0., 1.]), Some(20.)));
+    }
+    #[test]
+    fn plain_text() {
+        let s = "one\n\nاثنان\n😀 last";
+        let mut d = Doc::from_text(s);
+        let h = d.text_hash();
+        assert_eq!((d.to_text().as_str(), d.paras.len()), (s, 4));
+        for n in 0..s.encode_utf16().count() + 1 { let at = d.at_offset(n); assert_eq!(d.offset(at), n); }
+        d.caret = d.at_offset(4); d.anchor = d.caret;
+        d.type_in("a\nb");
+        d.enter(false);
+        assert_eq!(d.to_text(), "one\na\nb\n\nاثنان\n😀 last");
+        assert_ne!(d.text_hash(), h);
+        while d.undo(false) {}
+        assert_eq!(d.text_hash(), h);
+        assert_eq!(Doc::from_text("").to_text(), "");
     }
     #[test]
     fn directions() {

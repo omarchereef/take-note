@@ -1,5 +1,4 @@
-//! Trial: TakeNote drawn by Windows itself (Direct2D + DirectWrite) instead of a web view.
-//! It reads the real notes folder and lets you type, but never writes to it.
+//! TakeNote drawn by Windows itself (Direct2D + DirectWrite) instead of a web view. It works on the same notes folder.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(dead_code)]
 
@@ -11,6 +10,8 @@ mod clean;
 mod svg;
 #[path = "../../src-tauri/src/store.rs"]
 mod store;
+#[path = "../../src-tauri/src/files.rs"]
+mod files;
 mod platform { pub fn hide(_: &std::path::Path) {} }
 #[cfg(windows)]
 mod acts;
@@ -26,6 +27,8 @@ mod motion;
 mod note;
 #[cfg(windows)]
 mod over;
+#[cfg(windows)]
+mod pages;
 #[cfg(windows)]
 mod ui;
 

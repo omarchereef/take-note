@@ -7,6 +7,7 @@ use crate::{
     library::s,
     look::{asset, t, with},
     note::Open,
+    pages,
     over::{Dialog, Finding, From, Item, Pop, Popup, Target, Toast, NOTE_COLORS},
     ui::{Act, App, Filter, Focus},
 };
@@ -22,7 +23,8 @@ use windows::{
 
 /// A question that a window of Windows asks. It runs outside of the App, which goes on painting meanwhile.
 #[derive(Clone, Debug)]
-pub enum Job { Images(Option<Target>), Tnote(String, String), Txt(String, String), Color }
+pub enum Job { Images(Option<Target>), Tnote(String, String), Txt(String, String), Color, Open, Folder, /// tab, suggested name, whether the tab closes afterwards
+    File(usize, String, bool) }
 pub const JOB: u32 = WM_APP + 1;
 const TOAST: usize = 3;
 pub const SIZES: [u16; 18] = [10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 36, 42, 48, 60, 72];
@@ -48,6 +50,32 @@ pub fn ask(h: HWND, job: &Job) -> Vec<String> {
                     d.Show(Some(h))?;
                     let all = d.GetResults()?;
                     Ok((0..all.GetCount()?).filter_map(|i| path(&all.GetItemAt(i).ok()?)).collect())
+                }
+                Job::Open => {
+                    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                    let names = ["Text files", "All files"].map(HSTRING::from);
+                    let specs = ["*.txt;*.md;*.log;*.ini;*.json;*.csv;*.xml;*.html;*.css;*.js;*.tnote", "*.*"].map(HSTRING::from);
+                    d.SetFileTypes(&[0, 1].map(|i| COMDLG_FILTERSPEC { pszName: PCWSTR(names[i].as_ptr()), pszSpec: PCWSTR(specs[i].as_ptr()) }))?;
+                    d.SetOptions(d.GetOptions()? | FOS_ALLOWMULTISELECT)?;
+                    d.Show(Some(h))?;
+                    let all = d.GetResults()?;
+                    Ok((0..all.GetCount()?).filter_map(|i| path(&all.GetItemAt(i).ok()?)).collect())
+                }
+                Job::Folder => {
+                    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                    d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS)?;
+                    d.Show(Some(h))?;
+                    Ok(path(&d.GetResult()?).into_iter().collect())
+                }
+                Job::File(_, name, _) => {
+                    let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
+                    let names = ["Text files", "All files"].map(HSTRING::from);
+                    let specs = ["*.txt", "*.*"].map(HSTRING::from);
+                    d.SetFileTypes(&[0, 1].map(|i| COMDLG_FILTERSPEC { pszName: PCWSTR(names[i].as_ptr()), pszSpec: PCWSTR(specs[i].as_ptr()) }))?;
+                    if name.to_lowercase().ends_with(".txt") { d.SetDefaultExtension(&HSTRING::from("txt"))?; } else { d.SetFileTypeIndex(2)?; }
+                    d.SetFileName(&HSTRING::from(name.as_str()))?;
+                    d.Show(Some(h))?;
+                    Ok(path(&d.GetResult()?).into_iter().collect())
                 }
                 Job::Tnote(_, name) | Job::Txt(_, name) => {
                     let ext = if matches!(job, Job::Txt(..)) { "txt" } else { "tnote" };
@@ -81,7 +109,7 @@ impl App {
         self.toast = Some(Toast { text: text.into(), act, id });
         unsafe { SetTimer(Some(self.g.hwnd), TOAST, 4000, None); }
     }
-    fn question(&mut self, title: String, text: String, buttons: Vec<(String, Option<Act>, bool, bool)>) { self.dialog = Some(Dialog { title, text, hint: String::new(), field: None, buttons, support: false }); }
+    pub fn question(&mut self, title: String, text: String, buttons: Vec<(String, Option<Act>, bool, bool)>) { self.dialog = Some(Dialog { title, text, hint: String::new(), field: None, buttons, support: false }); }
     /// Asks before something is gone for good.
     fn confirm(&mut self, title: &str, text: String, ok: &str, act: Act) {
         let ar = self.ar;
@@ -102,7 +130,7 @@ impl App {
         if let Some(f) = d.field { self.answer = f.str().trim().into(); if self.answer.is_empty() { return } }
         self.act(act);
     }
-    fn job(&mut self, j: Job) { self.job = Some(j); unsafe { let _ = PostMessageW(Some(self.g.hwnd), JOB, Default::default(), Default::default()); } }
+    pub fn job(&mut self, j: Job) { self.job = Some(j); unsafe { let _ = PostMessageW(Some(self.g.hwnd), JOB, Default::default(), Default::default()); } }
     /// What the window of a job answered.
     pub fn job_done(&mut self, job: Job, got: Vec<String>) {
         let Some(first) = got.first().cloned() else { return };
@@ -117,6 +145,9 @@ impl App {
             }
             Job::Tnote(id, _) => { let r = self.store.export_tnote(&id, first.as_ref()); self.told(r, first); }
             Job::Txt(text, _) => { let r = std::fs::write(&first, text.replace('\n', "\r\n")).map_err(|e| e.to_string()); self.told(r, first); }
+            Job::Open => for f in got { self.open_path(&f); },
+            Job::Folder => self.ask_dir(first),
+            Job::File(i, _, close) => self.write_file(i, &first, close),
             Job::Color => self.set_note(&[("paper", first.into())]),
         }
         self.redraw();
@@ -133,7 +164,7 @@ impl App {
         let had = o.doc.images.len();
         o.edit(f);
         for n in had..o.doc.images.len() { let m = &mut o.doc.images[n]; m.size = asset(&self.store, &m.src).and_then(|p| self.g.picture_size(&p)).unwrap_or((0., 0.)); }
-        let changed = o.touched;
+        let changed = o.touched || o.file.is_some();
         if self.finding.is_some() { self.search_again(false); }
         if changed { self.save_soon(); }
         self.reveal();
@@ -148,13 +179,15 @@ impl App {
     }
     fn set_font(&mut self, k: &str, v: Value) {
         let Some(i) = self.active else { return };
+        // the font of text files is the one of the settings
+        if self.is_file() { return self.setting(match k { "family" => "fontFamily", "size" => "fontSize", _ => "fontWeight" }, v) }
         let mut f = json!({ "family": self.tabs[i].font(&self.settings), "size": self.tabs[i].pick(&self.settings, "size", "fontSize", 16.), "weight": self.tabs[i].pick(&self.settings, "weight", "fontWeight", 400.) });
         f[k] = v;
         self.set_note(&[("font", f)]);
         self.tabs[i].measure(&self.settings);
         self.use_font();
     }
-    fn add_pictures(&mut self, files: &[String]) {
+    pub fn add_pictures(&mut self, files: &[String]) {
         let id = self.open_id();
         let mut new = vec![];
         for f in files { match self.store.save_asset_file(&id, f.as_ref()) { Ok(url) => new.push(Image::new(&url, "")), Err(e) => self.toast(format!("{e:?}"), None) } }
@@ -289,7 +322,7 @@ impl App {
                     Item::new(w("changeIcon"), "emoji", "", Act::Icons(to.clone())), Item::new(w(if cover { "changeCover" } else { "addCover" }), "image", "", Act::Covers(to)), Item::Line, Item::danger(w("deleteGroup"), "delete", Act::AskDropGroup(g)),
                 ]);
             }
-            Some(Act::Tab(i) | Act::Close(i)) => { let id = s(&self.tabs[i].note, "id").to_string(); self.menu(vec![Item::new(w("closeTab"), "", "Ctrl+W", Act::Close(i)), Item::new(w("closeOthers"), "", "", Act::CloseOthers(i)), Item::Line, Item::new(w("showInExplorer"), "folder_open", "", Act::Reveal(id))]) }
+            Some(Act::Tab(i) | Act::Close(i)) => { let mut m = vec![Item::new(w("closeTab"), "", "Ctrl+W", Act::Close(i)), Item::new(w("closeOthers"), "", "", Act::CloseOthers(i))]; let show = match &self.tabs[i].file { None => Some(Act::Reveal(self.open_id_of(i))), Some(f) if !f.path.is_empty() => Some(Act::RevealFile(f.path.clone())), _ => None }; if let Some(a) = show { m.extend([Item::Line, Item::new(w("showInExplorer"), "folder_open", "", a)]); } self.menu(m) }
             Some(Act::Focus(who)) if who != Focus::Body => { self.set_focus(who); self.menu(vec![Item::new(w("undo"), "arrow_undo", "Ctrl+Z", Act::Undo(false)), Item::Line, Item::new(w("cut"), "", "Ctrl+X", Act::Cut), Item::new(w("copy"), "copy", "Ctrl+C", Act::Copy), Item::new(w("paste"), "", "Ctrl+V", Act::Paste(true)), Item::Line, Item::new(w("selectAll"), "", "Ctrl+A", Act::All)]) }
             None if self.active.is_some() => self.act(Act::EditMenu),
             None if self.filter != Filter::Trash => {
@@ -370,7 +403,9 @@ impl App {
     pub fn typed(&mut self, text: &str) {
         if self.popup.is_some() || self.dialog.is_some() && self.focus != Focus::Dialog { return }
         if let Some(f) = self.in_field() { f.insert(text); return self.field_changed() }
-        if self.active.is_none() || self.shortcut(text) { return }
+        if self.active.is_none() { return }
+        if self.is_file() { return self.edit(|d| d.type_in(text)) }
+        if self.shortcut(text) { return }
         self.edit(|d| d.type_in(text));
         self.follow_slash(text);
         self.redraw();
@@ -381,25 +416,43 @@ impl App {
         let ar = self.ar;
         let w = |k: &str| t(k, ar);
         let note = self.active.map(|i| self.open_id_of(i));
+        let file = self.is_file();
+        // a text file has no looks
+        if file && matches!(act, Act::Mark(_) | Act::Ink(_) | Act::Marker(_) | Act::Kind(_) | Act::List(_) | Act::Table(_) | Act::NewTable | Act::Rule | Act::Callout | Act::Images | Act::Paper | Act::Palette(_) | Act::HeadingMenu) { return }
         match act {
+            Act::Settings => self.show_settings(),
+            Act::Choose(k) => { let m = self.choose_menu(k); self.menu(m); self.show_checked(); }
+            Act::Set(k, v) => self.setting(k, v),
+            Act::PickDir => self.job(Job::Folder),
+            Act::UseDir(d, take) => self.use_dir(&d, take),
+            Act::NewText => self.new_text(),
+            Act::NewTab => if s(&self.settings, "newTabType") == "text" { self.new_text() } else { self.run(Act::NewIn(String::new())) },
+            Act::OpenFile => self.job(Job::Open),
+            Act::SaveFile(i, other, close) => self.save_file(i, other, close),
+            Act::Forget(i) => if i < self.tabs.len() { self.drop_tab(i); },
+            Act::RevealFile(p) => reveal(&p),
             Act::FileMenu => {
-                let mut m = vec![Item::new(w("newNote"), "note_add", "Ctrl+N", Act::New)];
-                if let Some(id) = &note {
+                let mut m = vec![Item::new(w("newNote"), "note_add", "Ctrl+N", Act::New), Item::new(w("newTextTab"), "document_add", "Ctrl+Shift+N", Act::NewText), Item::new(w("openFile"), "folder_open", "Ctrl+O", Act::OpenFile)];
+                if let (Some(i), true) = (self.active, file) {
+                    m.extend([Item::Line, Item::new(w("save"), "save", "Ctrl+S", Act::SaveFile(i, false, false)), Item::new(w("saveAs"), "", "Ctrl+Shift+S", Act::SaveFile(i, true, false)), Item::Line, Item::new(w("closeTab"), "", "Ctrl+W", Act::Close(i))]);
+                } else if let Some(id) = &note {
                     let title = self.active.map_or(String::new(), |i| self.tabs[i].name(ar));
                     m.extend([Item::Line, Item::new(w("save"), "save", "Ctrl+S", Act::Save), Item::new(w("saveTnote"), "", "Ctrl+Shift+S", Act::SaveTnote(id.clone(), title)), Item::new(w("exportTxt"), "", "", Act::SaveTxt),
                         Item::new(w("showInExplorer"), "folder_open", "", Act::Reveal(id.clone())), Item::danger(w("delete"), "delete", Act::Trash(vec![id.clone()])), Item::Line, Item::new(w("closeTab"), "", "Ctrl+W", Act::Close(self.active.unwrap()))]);
                 }
                 m.push(Item::Line);
+                m.push(Item::new(w("settings"), "settings", "Ctrl+,", Act::Settings));
                 m.push(Item::new(w("exit"), "", "", Act::Quit));
                 self.menu(m);
             }
             Act::EditMenu => {
-                let dir = self.active.and_then(|i| { let d = &self.tabs[i].doc; d.paras[d.caret.p].forced });
+                let dir = self.active.and_then(|i| self.tabs[i].dir());
                 let mut m = vec![
                     Item::new(w("undo"), "arrow_undo", "Ctrl+Z", Act::Undo(false)), Item::new(w("redo"), "arrow_redo", "Ctrl+Y", Act::Undo(true)), Item::Line, Item::new(w("cut"), "", "Ctrl+X", Act::Cut), Item::new(w("copy"), "copy", "Ctrl+C", Act::Copy),
                     Item::new(w("paste"), "", "Ctrl+V", Act::Paste(false)), Item::new(w("pastePlain"), "", "Ctrl+Shift+V", Act::Paste(true)), Item::Line, Item::new(w("find"), "search", "Ctrl+F", Act::Find(false)), Item::new(w("replace"), "", "Ctrl+H", Act::Find(true)),
                     Item::new(w("selectAll"), "", "Ctrl+A", Act::All), Item::new(w("timeDate"), "", "F5", Act::Date), Item::Line, Item::check(w("dirAuto"), "", dir.is_none(), Act::Dir(None)), Item::check(w("dirRtl"), "", dir == Some(true), Act::Dir(Some(true))), Item::check(w("dirLtr"), "", dir == Some(false), Act::Dir(Some(false))),
                 ];
+                if file { m.remove(6); }
                 m.extend(self.table_items());
                 self.menu(m);
             }
@@ -407,7 +460,7 @@ impl App {
                 let list = s(&self.settings, "libraryView") == "list";
                 let mut m = vec![];
                 if note.is_some() { m.extend([Item::new(w("zoomIn"), "", "Ctrl+Plus", Act::Zoom(1)), Item::new(w("zoomOut"), "", "Ctrl+Minus", Act::Zoom(-1)), Item::new(w("zoomReset"), "", "Ctrl+0", Act::Zoom(0)), Item::Line]); }
-                m.extend([Item::check(w("statusBar"), "", self.settings["showStatusBar"] != false, Act::Flip("showStatusBar")), Item::Line, Item::check(w("gridView"), "", !list, Act::View("grid")), Item::check(w("listView"), "", list, Act::View("list"))]);
+                m.extend([Item::check(w("statusBar"), "", self.settings["showStatusBar"] != false, Act::Flip("showStatusBar")), Item::check(w("wordWrap"), "", self.settings["wordWrap"] != false, Act::Flip("wordWrap")), Item::Line, Item::check(w("gridView"), "", !list, Act::View("grid")), Item::check(w("listView"), "", list, Act::View("list"))]);
                 self.menu(m);
             }
             Act::HeadingMenu => self.menu(vec![Item::new(w("blkText"), "", "", Act::Kind(Kind::Text)), Item::new(w("blkH1"), "", "", Act::Kind(Kind::H1)), Item::new(w("blkH2"), "", "", Act::Kind(Kind::H2)), Item::new(w("blkH3"), "", "", Act::Kind(Kind::H3)), Item::new(w("blkQuote"), "", "", Act::Kind(Kind::Quote))]),
@@ -537,8 +590,9 @@ impl App {
             Act::RevealFolder(f) => unsafe { ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(self.store.root().join(f).as_path()), None, None, SW_SHOWNORMAL); },
             Act::SaveTnote(id, name) => { self.save_all(); self.job(Job::Tnote(id, name)); }
             Act::SaveTxt => { let Some(i) = self.active else { return }; let o = &self.tabs[i]; let title = o.title.str(); let text = if title.is_empty() { o.doc.plain() } else { format!("{title}\n\n{}", o.doc.plain()) }; let name = o.name(ar); self.job(Job::Txt(text, name)); }
-            Act::Save => { let Some(i) = self.active else { return }; self.tabs[i].touched = true; if self.save_all() { let p = self.tabs[i].text("path").to_string(); self.toast(with("savedTo", ar, &p), None); } }
-            Act::CloseOthers(i) => { let keep = self.open_id_of(i); for id in (0..self.tabs.len()).map(|i| self.open_id_of(i)).collect::<Vec<_>>() { if id != keep { if let Some(i) = self.tab_of(&id) { self.run(Act::Close(i)); } } } }
+            Act::Save => { let Some(i) = self.active else { return }; if file { return self.save_file(i, false, false) } self.tabs[i].touched = true; if self.save_all() { let p = self.tabs[i].text("path").to_string(); self.toast(with("savedTo", ar, &p), None); } }
+            Act::CloseOthers(i) => { // from the end, so that the places of the others stay; a question stops it
+                for n in (0..self.tabs.len()).rev() { if n != i { self.run(Act::Close(n)); if self.dialog.is_some() { break } } } }
 
             // ---- the text
             Act::Undo(redo) => { if let Some(f) = self.in_field() { if f.undo(redo) { self.field_changed(); } } else { self.edit(|d| { d.undo(redo); }) } }
@@ -550,21 +604,27 @@ impl App {
                 let Some(i) = self.active else { return };
                 let d = &self.tabs[i].doc;
                 if d.caret == d.anchor && !d.paras[d.caret.p].kind.solid() { return }
-                crate::ui::set_clipboard(self.g.hwnd, &d.selected_text(), &clean::wrap(&d.selected_html()));
+                crate::ui::set_clipboard(self.g.hwnd, &d.selected_text(), &if file { String::new() } else { clean::wrap(&d.selected_html()) });
                 if act == Act::Cut { self.edit(|d| d.erase(false, d.caret)); }
             }
             Act::Paste(plain) => {
-                let html = if plain || self.focus != Focus::Body { None } else { crate::ui::clipboard_html(self.g.hwnd) };
+                let html = if plain || file || self.focus != Focus::Body { None } else { crate::ui::clipboard_html(self.g.hwnd) };
                 if let (Some(h), true) = (html, self.active.is_some()) {
                     let page = clean::clean(&h);
                     if !page.is_empty() { let page = self.keep_pictures(&page); return self.edit(|d| d.insert_doc(Doc::from_html(&page))) }
+                }
+                if self.active.is_some() && !file && !plain && self.focus == Focus::Body && crate::ui::clipboard(self.g.hwnd).is_none() {
+                    let Some(p) = pages::clipboard_picture(self.g.hwnd) else { return };
+                    self.add_pictures(&[p.to_string_lossy().into_owned()]);
+                    let _ = std::fs::remove_file(p);
+                    return;
                 }
                 let Some(text) = crate::ui::clipboard(self.g.hwnd) else { return };
                 if let Some(f) = self.in_field() { f.insert(&text); return self.field_changed() }
                 self.edit(|d| d.type_in(&text));
             }
             Act::Date => { let now = crate::look::now(ar); self.edit(|d| d.type_in(&now)) }
-            Act::Dir(d) => self.edit(|x| x.set_dir(d)),
+            Act::Dir(d) => if let (Some(i), true) = (self.active, file) { if let Some(f) = &mut self.tabs[i].file { f.dir = d; } self.save_soon(); self.reveal(); } else { self.edit(|x| x.set_dir(d)) },
             Act::Mark(m) => { self.set_focus(Focus::Body); self.edit(|d| d.mark(m)) }
             Act::Ink(c) => { if !c.is_empty() { self.ink = c; } self.act(Act::Mark(Mark::Color(crate::svg::color(c)))) }
             Act::Marker(c) => { if !c.is_empty() { self.marker = c; } self.act(Act::Mark(Mark::Back(crate::svg::color(c)))) }
@@ -633,7 +693,7 @@ impl App {
         let (h, top) = (self.g.size().1, match p.from { From::Box(b) => b.y + b.h, From::Point(_, y) => y });
         let _ = (h, top);
     }
-    pub fn setting(&mut self, k: &str, v: Value) { self.settings = self.store.set_settings(json!({ k: v })); }
+    pub fn setting(&mut self, k: &str, v: Value) { self.settings = self.store.set_settings(json!({ k: v })); self.apply(k); }
     /// Chooses a card or lets go of it; with Shift everything up to it.
     pub fn select(&mut self, k: String, range: bool) {
         if self.sel.is_empty() { self.bulk_id = self.next_id(); }
@@ -651,5 +711,9 @@ impl App {
 fn reveal(path: &str) { unsafe { ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("explorer.exe"), &HSTRING::from(format!("/select,\"{path}\"")), None, SW_SHOWNORMAL); } }
 
 impl Open {
-    pub fn name(&self, ar: bool) -> String { let n = self.title.str(); if !n.trim().is_empty() { return n.trim().into() } self.doc.saved_text().lines().map(str::trim).find(|l| !l.is_empty()).map_or(t("untitled", ar).into(), |l| l.chars().take(60).collect()) }
+    /// The direction chosen for the line with the caret, or for the whole text file.
+    pub fn dir(&self) -> Option<bool> { self.file.as_ref().map_or(self.doc.paras[self.doc.caret.p].forced, |f| f.dir) }
+    pub fn name(&self, ar: bool) -> String {
+        if let Some(f) = &self.file { return if f.name.is_empty() { t("untitled", ar).into() } else { f.name.clone() } }
+        let n = self.title.str(); if !n.trim().is_empty() { return n.trim().into() } self.doc.saved_text().lines().map(str::trim).find(|l| !l.is_empty()).map_or(t("untitled", ar).into(), |l| l.chars().take(60).collect()) }
 }

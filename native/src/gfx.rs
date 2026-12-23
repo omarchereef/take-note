@@ -565,3 +565,38 @@ fn has_letter(c: &IDWriteFontCollection, name: &HSTRING, letter: u32) -> bool {
             && c.GetFontFamily(i).and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)).and_then(|f| f.HasCharacter(letter)).is_ok_and(|b| b.as_bool())
     }
 }
+
+/// Turns any picture file that Windows can read into a PNG.
+pub fn to_png(from: &Path, to: &Path) -> Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let f = wic.CreateDecoderFromFilename(&HSTRING::from(from), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        f.GetSize(&mut w, &mut h)?;
+        encode(&wic, to, w, h, |o| o.WriteSource(&f, std::ptr::null()))
+    }
+}
+/// Writes a PNG of `w` x `h` points: red, green, blue, opacity, one byte each.
+pub fn write_png(to: &Path, w: u32, h: u32, points: &[u8]) -> Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let b = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppRGBA, w * 4, points)?;
+        encode(&wic, to, w, h, |o| o.WriteSource(&b, std::ptr::null()))
+    }
+}
+unsafe fn encode(wic: &IWICImagingFactory, to: &Path, w: u32, h: u32, f: impl FnOnce(&IWICBitmapFrameEncode) -> Result<()>) -> Result<()> {
+    unsafe {
+        let s = wic.CreateStream()?;
+        s.InitializeFromFilename(&HSTRING::from(to), windows::Win32::Foundation::GENERIC_WRITE.0)?;
+        let e = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        e.Initialize(&s, WICBitmapEncoderNoCache)?;
+        let (mut o, mut bag) = (None, None);
+        e.CreateNewFrame(&mut o, &mut bag)?;
+        let Some(o) = o else { return Err(windows::Win32::Foundation::E_FAIL.into()) };
+        o.Initialize(bag.as_ref())?;
+        o.SetSize(w, h)?;
+        f(&o)?;
+        o.Commit()?;
+        e.Commit()
+    }
+}

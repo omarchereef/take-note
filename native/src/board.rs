@@ -32,7 +32,7 @@ impl App {
         let q = r(((w - bw) / 2.).round(), ((h - bh) / 2.).round(), bw, bh);
         let (no, yes) = (self.button_w(t("cancel", self.ar), "", false), self.button_w(t("insert", self.ar), "", false));
         // tools, line, colours, line, width, its number, line, undo, redo, clear, line, paper, room, cancel, insert
-        let all = [(0, 100.), (9, 13.), (1, 250.), (9, 13.), (2, 110.), (3, 22.), (9, 13.), (4, 32.), (5, 32.), (6, 32.), (9, 13.), (7, 110.), (8, 0.), (10, no), (11, yes)];
+        let all = [(0, 100.), (9, 13.), (1, 250.), (9, 13.), (2, 110.), (3, 22.), (9, 13.), (4, 32.), (5, 32.), (6, 32.), (9, 13.), (7, 134.), (8, 0.), (10, no), (11, yes)];
         let (mut rows, mut used) = (vec![vec![]], 0f32);
         for i in all {
             if used + i.1 > bw - 22. && used > 0. { rows.push(vec![]); used = 0.; }
@@ -73,11 +73,11 @@ impl App {
     fn board_point(&self, p: (f32, f32)) -> (f32, f32) { let (s, k) = (self.board_boxes().2, self.g.dpi()); ((p.0 - s.x) * k, (p.1 - s.y) * k) }
     /// The pressed mouse on the sheet: `step` 0 starts, 1 goes on, 2 ends a stroke.
     pub fn draw(&mut self, p: (f32, f32), step: u8) {
-        let (at, k) = (self.board_point(p), self.g.dpi());
+        let (at, k, hard) = (self.board_point(p), self.g.dpi(), self.pressure);
         let Some(b) = &mut self.board else { return };
         let a = match step {
-            0 => { b.drawn = true; let c = crate::svg::color(&b.color).unwrap_or([0., 0., 0., 1.]); b.pad.down(b.tool, [c[0], c[1], c[2]], b.size * k, at) }
-            1 => b.pad.go(at),
+            0 => { b.drawn = true; let c = crate::svg::color(&b.color).unwrap_or([0., 0., 0., 1.]); b.pad.down(b.tool, [c[0], c[1], c[2]], b.size * k, at, hard) }
+            1 => b.pad.go(at, hard),
             _ => { b.pad.up(); b.pad.all() }
         };
         b.mark(a);

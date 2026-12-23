@@ -3,7 +3,9 @@
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool { Pen, Marker, Eraser }
 #[derive(Clone)]
-pub struct Stroke { tool: Tool, color: [f32; 3], width: f32, points: Vec<(f32, f32)> }
+pub struct Stroke { tool: Tool, color: [f32; 3], width: f32, points: Vec<(f32, f32)>,
+    /// how hard the pen pressed at each point, 0.5 for a mouse
+    hard: Vec<f32> }
 /// A part of the picture: left, top, right, bottom.
 pub type Area = (usize, usize, usize, usize);
 
@@ -24,18 +26,18 @@ impl Pad {
     pub fn can(&self, redo: bool) -> bool { !(if redo { &self.undone } else { &self.strokes }).is_empty() }
 
     /// Starts a stroke. `width` in points of the picture.
-    pub fn down(&mut self, tool: Tool, color: [f32; 3], width: f32, at: (f32, f32)) -> Area {
-        let s = Stroke { tool, color, width: match tool { Tool::Pen => width.max(1.), Tool::Marker => width * 4., Tool::Eraser => width * 3. }, points: vec![at] };
+    pub fn down(&mut self, tool: Tool, color: [f32; 3], width: f32, at: (f32, f32), hard: f32) -> Area {
+        let s = Stroke { tool, color, width: match tool { Tool::Pen => width.max(1.), Tool::Marker => width * 4., Tool::Eraser => width * 3. }, points: vec![at], hard: vec![hard] };
         self.now = Some((s, vec![0; self.w * self.h], self.px.clone(), (self.w, self.h, 0, 0)));
         self.line(at, at)
     }
     /// Goes on to `at`: a curve through the middles of the points, as smooth as the hand meant it.
-    pub fn go(&mut self, at: (f32, f32)) -> Area {
+    pub fn go(&mut self, at: (f32, f32), hard: f32) -> Area {
         let Some((s, ..)) = &mut self.now else { return (0, 0, 0, 0) };
         let n = s.points.len();
         let last = s.points[n - 1];
         if (last.0 - at.0).abs() + (last.1 - at.1).abs() < 0.5 { return (0, 0, 0, 0) }
-        s.points.push(at);
+        s.points.push(at); s.hard.push(hard);
         let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
         let (from, to) = (if n > 1 { mid(s.points[n - 2], last) } else { last }, mid(last, at));
         let long = (from.0 - to.0).abs() + (from.1 - to.1).abs();
@@ -58,7 +60,7 @@ impl Pad {
     /// Covers the points near the line from `a` to `b` and puts the stroke over what was there.
     fn line(&mut self, a: (f32, f32), b: (f32, f32)) -> Area {
         let Some((s, cover, before, all)) = &mut self.now else { return (0, 0, 0, 0) };
-        let half = s.width / 2.;
+        let half = if s.tool == Tool::Pen { (s.width * (0.55 + s.hard.last().unwrap() * 0.9)).max(1.) } else { s.width } / 2.;
         let edge = |v: f32, most: usize| (v.max(0.) as usize).min(most);
         let area = (edge(a.0.min(b.0) - half - 1., self.w), edge(a.1.min(b.1) - half - 1., self.h), edge(a.0.max(b.0) + half + 2., self.w), edge(a.1.max(b.1) + half + 2., self.h));
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -105,8 +107,8 @@ impl Pad {
         // what was cleared away need not be drawn
         let from = all.iter().rposition(Option::is_none).map_or(0, |i| { self.px.fill(0); i + 1 });
         for s in all[from..].iter().flatten() {
-            self.down(s.tool, s.color, match s.tool { Tool::Pen => s.width, Tool::Marker => s.width / 4., Tool::Eraser => s.width / 3. }, s.points[0]);
-            for p in &s.points[1..] { self.go(*p); }
+            self.down(s.tool, s.color, match s.tool { Tool::Pen => s.width, Tool::Marker => s.width / 4., Tool::Eraser => s.width / 3. }, s.points[0], s.hard[0]);
+            for (p, k) in s.points.iter().zip(&s.hard).skip(1) { self.go(*p, *k); }
             self.up();
         }
         (self.strokes, self.undone) = (all, undone);
@@ -152,18 +154,18 @@ mod tests {
     fn draws_erases_and_takes_back() {
         let mut p = Pad::new(100, 60, vec![]);
         assert!(p.picture(4, 0, 24.).is_none());
-        p.down(Tool::Pen, [1., 0., 0.], 6., (10., 30.));
-        for x in 11..80 { p.go((x as f32, 30.)); }
+        p.down(Tool::Pen, [1., 0., 0.], 6., (10., 30.), 0.5);
+        for x in 11..80 { p.go((x as f32, 30.), 0.5); }
         p.up();
         assert_eq!((at(&p, 40, 30), at(&p, 40, 40), at(&p, 78, 30)[3]), ([255, 0, 0, 255], [0; 4], 255));
         let one = p.px.clone();
-        p.down(Tool::Marker, [1., 1., 0.], 4., (40., 10.));
-        p.go((40., 50.));
+        p.down(Tool::Marker, [1., 1., 0.], 4., (40., 10.), 0.5);
+        p.go((40., 50.), 0.5);
         p.up();
         // yellow over red stays red, over nothing it is a thin yellow
         assert_eq!(at(&p, 40, 30), [255, 0, 0, 255]);
         assert!((85..=93).contains(&at(&p, 40, 18)[3]));
-        p.down(Tool::Eraser, [0.; 3], 10., (40., 30.));
+        p.down(Tool::Eraser, [0.; 3], 10., (40., 30.), 0.5);
         p.up();
         assert_eq!(at(&p, 40, 30)[3], 0);
         let three = p.px.clone();
@@ -181,7 +183,7 @@ mod tests {
     #[test]
     fn picture_is_cut_to_the_drawing() {
         let mut p = Pad::new(200, 200, vec![]);
-        p.down(Tool::Pen, [0.; 3], 10., (100., 100.));
+        p.down(Tool::Pen, [0.; 3], 10., (100., 100.), 0.5);
         p.up();
         let (w, h, px) = p.picture(16, 1, 24.).unwrap();
         assert!((40..46).contains(&w) && w == h && px.len() == w * h * 4);

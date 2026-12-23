@@ -132,6 +132,10 @@ impl Gfx {
         let e = (radius - width / 2.).max(0.);
         unsafe { self.t().DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: i.d(), radiusX: e, radiusY: e }, self.ink(c), width, None) }
     }
+    pub fn dashes(&self, q: R, radius: f32, width: f32, c: Color) {
+        let look = D2D1_STROKE_STYLE_PROPERTIES { dashStyle: D2D1_DASH_STYLE_DASH, ..Default::default() };
+        unsafe { if let Ok(s) = self.d2d.CreateStrokeStyle(&look, None) { let i = q.inset(width / 2.); self.t().DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: i.d(), radiusX: radius, radiusY: radius }, self.ink(c), width, &s) } }
+    }
     pub fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, c: Color) { unsafe { self.t().DrawLine(v(a), v(b), self.ink(c), width, &self.round) } }
     pub fn circle(&self, x: f32, y: f32, radius: f32, c: Color) { unsafe { self.t().FillEllipse(&D2D1_ELLIPSE { point: v((x, y)), radiusX: radius, radiusY: radius }, self.ink(c)) } }
     /// A soft shadow, close to a CSS box-shadow of this blur.

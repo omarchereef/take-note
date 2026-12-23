@@ -21,8 +21,8 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT}},
-        System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, Threading::{GetCurrentProcess, GetProcessTimes}},
-        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, ShellExecuteW, HDROP}, WindowsAndMessaging::*},
+        System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::{OleInitialize, CF_UNICODETEXT}, Threading::{GetCurrentProcess, GetProcessTimes}},
+        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::{KeyboardAndMouse::*, Pointer::*}, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
 
@@ -74,6 +74,7 @@ pub struct App {
     pub focus: Focus, pub search: Field, pub spots: RefCell<Vec<Spot>>, pub sel: Vec<String>, pub last_sel: Option<String>, pub bulk_id: u32, pub ink: &'static str, pub marker: &'static str, pub moving_cover: Option<String>,
     // the settings page, the tab under it, where the library stood; what the session file holds; the turn of the folder watcher
     pub speller: Option<crate::spell::Speller>, pub release: Option<crate::update::Release>, pub installer: Option<PathBuf>, pub asked_update: bool,
+    pub drop_hint: bool, pub pressure: f32,
     pub board: Option<crate::board::Board>, pub in_settings: bool, pub back: Option<usize>, pub lib_scroll: f32, pub session: Value, pub watcher: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub caret_on: bool, high: u16, painted: bool,
     pub motion: Motion, glide: Option<Glide>,
@@ -91,7 +92,7 @@ impl App {
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), drag: Drag::None, pressed: None, clicks: (0, 0, (0., 0.)), combo: None, carried: None,
             popup: None, dialog: None, toast: None, tip: None, finding: None, last_find: Field::default(), slash: None, covers: RefCell::default(), from: From::Point(0., 0.), ids: 0, answer: String::new(), job: None,
-            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, speller: None, release: None, installer: None, asked_update: false, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
+            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, drop_hint: false, pressure: 0.5, speller: None, release: None, installer: None, asked_update: false, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
             motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
@@ -195,7 +196,7 @@ impl App {
         }
         let (w, h) = self.g.size();
         // what lies over the page needs all of it painted again
-        let over = !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some();
+        let over = !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some() || self.drop_hint;
         let alone = !self.stale.replace(false) && !fresh && !over;
         // the mouse is not over the page where something else is
         let mouse = self.mouse.get();
@@ -210,6 +211,7 @@ impl App {
         if v.y + v.h < h && !alone { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         self.mouse.set(mouse);
         self.paint_over(v);
+        if self.drop_hint { let q = r(8., 8., w - 16., h - 16.); self.g.fill_round(q, 10., self.c.accent_soft); self.g.dashes(q, 10., 2., self.c.accent); }
         if let Some(id) = &self.carried { if let Some(n) = self.notes.iter().find(|n| s(n, "id") == id) {
             let name = self.display_title(n);
             let b = r(mouse.0 + 12., mouse.1 + 8., self.g.width(&name, 13., 600).min(220.) + 25., 34.);
@@ -896,7 +898,7 @@ fn animated() -> bool {
     unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
     on.as_bool()
 }
-fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f)) }
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f)) }
 
 extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let word = |n: isize| ((n & 0xffff) as i16 as f32, (n >> 16 & 0xffff) as i16 as f32);
@@ -951,14 +953,12 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 return LRESULT(1);
             }
-            WM_DROPFILES => {
-                let k = HDROP(wp.0 as _);
-                let files = (0..DragQueryFileW(k, u32::MAX, None)).map(|i| { let mut b = vec![0u16; DragQueryFileW(k, i, None) as usize + 1]; DragQueryFileW(k, i, Some(&mut b)); b.pop(); String::from_utf16_lossy(&b) }).collect();
-                let mut p = POINT::default();
-                let _ = DragQueryPoint(k, &mut p);
-                DragFinish(k);
-                let _ = SetForegroundWindow(h);
-                with(|a| a.dropped(files, (p.x as f32 / dpi, p.y as f32 / dpi)));
+            // how hard a pen presses; the mouse messages that follow do the drawing
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                let mut pen = POINTER_PEN_INFO::default();
+                let hard = if GetPointerPenInfo(wp.0 as u32 & 0xffff, &mut pen).is_ok() && pen.penMask & PEN_MASK_PRESSURE != 0 && m != WM_POINTERUP { pen.pressure as f32 / 1024. } else { 0.5 };
+                with(|a| a.pressure = hard);
+                return DefWindowProcW(h, m, wp, lp);
             }
             WM_LBUTTONDOWN => { with(|a| a.down(xy)); }
             WM_MOUSEMOVE => {
@@ -1023,7 +1023,7 @@ const UPDATES: usize = 9;
 pub fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
         let dir = |v: &str| PathBuf::from(std::env::var_os(v).unwrap_or_default());
         let store = Store::open(&dir("APPDATA").join("TakeNote"), &dir("USERPROFILE").join("Documents")).map_err(|e| windows::core::Error::new(E_FAIL, format!("{e:?}")))?;
         // --open <note id> [scroll], --view list, --scroll <y>; everything else is a file to open
@@ -1050,7 +1050,7 @@ pub fn run() -> Result<()> {
         // a frame of one pixel keeps the shadow and the round corners of Windows 11
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         APP.with(|x| *x.borrow_mut() = Some(a));
-        DragAcceptFiles(h, true);
+        crate::drop::take_files(h);
         with(|a| {
             a.start_watch();
             if args.is_empty() || !files.is_empty() { a.restore_session(); }

@@ -19,6 +19,8 @@ mod acts;
 #[cfg(windows)]
 mod board;
 #[cfg(windows)]
+mod drop;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod library;

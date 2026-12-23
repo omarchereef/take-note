@@ -399,7 +399,7 @@ impl App {
         let w = x - 61. - 4.;
         let title = self.display_title(n);
         g.text(&title, Face::Ui, 14., 600, c.text, self.at(b, 61., 10.5, w, 19.), self.own(&title));
-        let p = Self::preview(n).join("  ");
+        let p = Self::preview(n).join(" ");
         g.text(&p, Face::Ui, 12.5, 400, c.text2, self.at(b, 61., 29.5, w, 16.), self.own(&p));
     }
 

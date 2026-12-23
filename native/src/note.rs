@@ -16,7 +16,7 @@ pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, 
 
 pub struct Open {
     pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
-    width: f32, size: f32, weight: u16, line: f32, face_ready: bool, count: (usize, usize),
+    width: f32, size: f32, weight: u16, line: f32, count: (usize, usize),
 }
 
 impl Open {
@@ -26,7 +26,7 @@ impl Open {
         let pick = |k: &str, d: &str| note["font"][k].as_f64().or(settings[d].as_f64());
         Open {
             size: pick("size", "fontSize").unwrap_or(16.) as f32, weight: pick("weight", "fontWeight").unwrap_or(400.) as u16, line: settings["lineHeight"].as_f64().unwrap_or(1.7) as f32,
-            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., face_ready: true,
+            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0.,
         }
     }
     pub fn font(&self, settings: &Value) -> String { let f = s(&self.note["font"], "family"); if f.is_empty() { s(settings, "fontFamily") } else { f }.into() }
@@ -209,8 +209,8 @@ impl Open {
         self.goal_x = None;
         self.count = self.doc.count();
     }
-    pub fn words(&self) -> (usize, usize) { (self.count.0 + s(&self.note, "title").split_whitespace().count() * 0, self.count.1) }
-    pub fn ready(&self) -> bool { self.face_ready }
+    /// Words and letters with the title, for the status bar.
+    pub fn words(&self) -> (usize, usize) { let n = s(&self.note, "title"); (self.count.0 + n.split_whitespace().count(), self.count.1 + n.encode_utf16().count()) }
 }
 
 impl App {
@@ -255,7 +255,7 @@ impl App {
         if let Some(k) = crate::svg::color(paper) { g.fill(q, k); }
         pattern(g, s(note, "pattern"), q, o.scroll);
         let oy = q.y - o.scroll; // page to window
-        let (ch, row, ty, body) = self.head(o);
+        let (ch, row, ty, _) = self.head(o);
         if ch > 0. && oy + ch > q.y { cover(g, &self.store, s(note, "cover"), r(a.x, oy, a.w, ch)); }
         let col = r(x, oy, w, 0.);
 
@@ -305,7 +305,6 @@ impl App {
         if note["pinned"] == true { chip(&mut mx, "pin", t("pinned", ar)); }
 
         self.paint_text(o, &c, q, oy);
-        let _ = body;
         g.unclip();
         self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
         self.scrollbar(q, o.scroll, o.content_h);
@@ -332,7 +331,12 @@ impl App {
                 let first = i == 0 || o.doc.paras[i - 1].cell != p.cell;
                 if first {
                     if k.row == 0 && o.doc.tables[k.table as usize].header { g.fill(area, c.hover); }
-                    g.border(R { x: area.x - 0.5, y: area.y - 0.5, w: area.w + 1., h: area.h + 1. }, 0., 1., c.stroke_strong);
+                    // shared lines are drawn once
+                    let (x, y) = (area.x - 0.5, area.y - 0.5);
+                    g.fill(r(x, y, area.w + 1., 1.), c.stroke_strong);
+                    g.fill(r(x, y + 1., 1., area.h - 1.), c.stroke_strong);
+                    if if self.ar { k.col == 0 } else { k.col + 1 == o.doc.tables[k.table as usize].cols } { g.fill(r(x + area.w, y + 1., 1., area.h - 1.), c.stroke_strong); }
+                    if !o.doc.paras[i..].iter().any(|p| p.cell.is_some_and(|n| n.table == k.table && n.row > k.row)) { g.fill(r(x, y + area.h, area.w + 1., 1.), c.stroke_strong); }
                 }
             }
             match p.kind {
@@ -347,9 +351,9 @@ impl App {
                         for (m, n) in [(at(3., 8.5), at(6., 11.5)), (at(6., 11.5), at(13., 4.5))] { g.line(m, n, 2.2 * k, [1.; 4]); }
                     } else { g.border(b, 4., 1.5, c.text2); }
                 }
-                Kind::Bullet => { let d = em * 0.36; g.circle(if l.rtl { area.x + area.w + em * 0.72 } else { area.x - em * 0.72 }, area.y + em * o.line / 2. + em * 0.06, d / 2., c.text) }
+                Kind::Bullet => { let d = em * 0.36; g.circle(if l.rtl { area.x + area.w + em * 0.9 } else { area.x - em * 0.72 }, area.y + em * o.line / 2. + em * 0.06, d / 2., c.text) }
                 Kind::Number => {
-                    let n = format!("{}.", l.number);
+                    let n = if l.rtl { format!("\u{200f}{}.\u{200f}", l.number) } else { format!("{}.", l.number) };
                     let b = r(if l.rtl { area.x + area.w + 0.28 * em } else { area.x - 3.28 * em }, area.y, 3. * em, em * o.line);
                     g.text(&n, Face::Note, em, o.weight, c.text, b, if l.rtl { Align::Left } else { Align::Right });
                 }

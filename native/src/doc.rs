@@ -128,7 +128,7 @@ impl Doc {
                 }
                 ("b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "a" | "span" | "mark" | "font" | "code" | "sub" | "sup", false) => {
                     let mut s = d.styles[inline.last().map_or(0, |s| s.1) as usize].clone();
-                    match n { "b" | "strong" => s.bold = true, "i" | "em" => s.italic = true, "u" => s.underline = true, "s" | "strike" | "del" => s.strike = true, "a" => (s.link, s.underline) = (true, true), "code" => s.code = true, "mark" => s.back = Some([1., 1., 0., 1.]), _ => {} }
+                    match n { "b" | "strong" => s.bold = true, "i" | "em" => s.italic = true, "u" => s.underline = true, "s" | "strike" | "del" => s.strike = true, "a" => (s.link, s.underline) = (true, true), "code" => s.code = true, "mark" => (s.back, s.color) = (Some([1., 1., 0., 1.]), Some([0., 0., 0., 1.])), _ => {} }
                     if let Some(c) = css(tag, "color").or(attr(tag, "color")).and_then(|c| crate::svg::color(&c)) { s.color = Some(c); }
                     if let Some(c) = css(tag, "background-color").or(css(tag, "background")).and_then(|c| crate::svg::color(&c)) { s.back = (c[3] > 0.).then_some(c); }
                     if let Some(w) = css(tag, "font-weight") { s.bold = w == "bold" || w.parse::<u32>().is_ok_and(|w| w >= 600); }
@@ -206,13 +206,24 @@ impl Doc {
             String::from_utf16_lossy(&t[if p == a.p { a.i } else { 0 }..if p == b.p { b.i } else { t.len() }])
         }).collect::<Vec<_>>().join("\r\n")
     }
-    /// Words and letters, for the status bar.
+    /// Words and letters, for the status bar. List marks, icons and table bars count, as in the saved plain text.
     pub fn count(&self) -> (usize, usize) {
-        let mut n = (0, 0);
+        let (mut n, mut number) = ((0, 0), 0);
         for p in &self.paras {
-            let s = String::from_utf16_lossy(&p.text);
-            n.0 += s.split_whitespace().count();
-            n.1 += s.chars().filter(|c| *c != '\n').count();
+            number = if p.kind == Kind::Number { if p.first { 1 } else { number + 1 } } else { 0 };
+            let mark = match p.kind {
+                Kind::Check(_) => "☑ ".into(),
+                Kind::Bullet => "• ".into(),
+                Kind::Number => format!("{number}. "),
+                Kind::Callout(i) => format!("{} ", self.icons[i as usize]),
+                Kind::Rule => "———".into(),
+                _ if p.cell.is_some_and(|c| c.col > 0) => " | ".into(),
+                _ => String::new(),
+            };
+            for s in [mark, String::from_utf16_lossy(&p.text)] {
+                n.0 += s.split_whitespace().count();
+                n.1 += s.chars().filter(|c| *c != '\n').map(char::len_utf16).sum::<usize>();
+            }
         }
         n
     }

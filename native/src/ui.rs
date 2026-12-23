@@ -130,7 +130,7 @@ impl App {
         }
         let (w, h) = self.g.size();
         self.g.fill(r(0., 0., w, h), self.c.layer);
-        self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - v.h).max(0.)));
+        self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - self.view_h.get()).max(0.)));
         match self.active { Some(i) => self.paint_note(&self.tabs[i], v), None => self.paint_library(v) }
         self.paint_title(w);
         self.paint_commands(w);
@@ -287,7 +287,7 @@ impl App {
         let (words, chars) = o.words();
         put(&mut x, &format!("{words} {}", t("words", ar)));
         put(&mut x, &format!("{chars} {}", t("chars", ar)));
-        let right = [t("saved", ar), if ar { "100%" } else { "Auto" }, if ar { "Auto" } else { "100%" }];
+        let right = [t("saved", ar), if ar { "\u{200e}100%\u{200e}" } else { "Auto" }, if ar { "Auto" } else { "100%" }];
         let mut x = q.w - 14. - right.iter().map(|s| g.width(s, 12., 400) + 18.).sum::<f32>();
         for s in right { put(&mut x, s); }
     }
@@ -335,8 +335,10 @@ impl App {
         self.redraw();
     }
     fn scroll_now(&self) -> f32 { self.active.map_or(self.scroll.get(), |i| self.tabs[i].scroll) }
+    /// Height of the part that scrolls.
+    fn window(&self) -> f32 { if self.active.is_some() { self.view().h } else { self.view_h.get() } }
     fn scroll_to(&mut self, y: f32) {
-        let h = self.view().h;
+        let h = self.window();
         match self.active { Some(i) => { let o = &mut self.tabs[i]; o.scroll = y.clamp(0., (o.content_h - h).max(0.)) } None => self.scroll.set(y.clamp(0., (self.content_h.get() - h).max(0.))) }
         self.redraw();
     }
@@ -358,7 +360,7 @@ impl App {
         let v = self.view();
         if let Some((y, from)) = self.grab {
             let content = self.active.map_or(self.content_h.get(), |i| self.tabs[i].content_h);
-            return self.scroll_to(from + (p.1 - y) * (content - v.h) / (v.h - self.thumb.get().h).max(1.));
+            return self.scroll_to(from + (p.1 - y) * (content - self.window()) / (self.window() - self.thumb.get().h).max(1.));
         }
         if let (true, Some(i)) = (self.selecting, self.active) {
             let to = self.tabs[i].hit(p.0, p.1 - v.y + self.tabs[i].scroll);
@@ -394,7 +396,7 @@ impl App {
     fn key(&mut self, vk: VIRTUAL_KEY) {
         let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
         let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
-        let page = self.view().h - 40.;
+        let page = self.window() - 40.;
         let Some(n) = self.active else {
             match vk { VK_NEXT => self.scroll_to(self.scroll_now() + page), VK_PRIOR => self.scroll_to(self.scroll_now() - page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), _ => {} }
             return;
@@ -534,6 +536,13 @@ pub fn run() -> Result<()> {
         let b = store.settings()["windowBounds"].clone();
         let n = |k: &str, d: i32| b[k].as_f64().map_or(d, |v| v as i32);
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), wc.lpszClassName, w!("TakeNote"), WS_OVERLAPPEDWINDOW, n("x", CW_USEDEFAULT), n("y", CW_USEDEFAULT), n("width", 1180), n("height", 780), None, None, Some(inst.into()), None)?;
+        // the saved size is what one sees: Windows adds invisible borders for resizing around it
+        if b.is_object() {
+            let d = GetDpiForWindow(h);
+            let k = d as f32 / 96.;
+            let e = GetSystemMetricsForDpi(SM_CXSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d);
+            let _ = SetWindowPos(h, None, n("x", 0) - e, n("y", 0), (n("width", 1180) as f32 * k) as i32 + 2 * e, (n("height", 780) as f32 * k) as i32 + e, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         let a = App::new(Gfx::new(h)?, store);
         let on = windows::core::BOOL(a.dark as i32);
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);

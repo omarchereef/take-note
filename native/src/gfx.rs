@@ -39,7 +39,7 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
 const ICONS: &str = include_str!("../../renderer/icons.js");
 
 pub struct Gfx {
-    pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory,
+    pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
     screen: Option<ID2D1HwndRenderTarget>, t: Option<ID2D1RenderTarget>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
     system: IDWriteFontCollection, plex: Option<IDWriteFontCollection1>,
     /// the first installed interface font, and the note font (None: the built-in one)
@@ -64,7 +64,7 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                hwnd, d2d, dw, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: None, brush: None, round, system, plex: None,
+                hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: None, brush: None, round, system, plex: None,
                 ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0,
             })
         }
@@ -429,8 +429,37 @@ impl Gfx {
     pub fn emoji(&self, s: &str, size: f32, q: R) {
         let u: Vec<u16> = s.encode_utf16().collect();
         let Ok(l) = self.layout(&u, Face::Emoji, size, 400, 0., q.w.max(size * 3.), false) else { return };
-        let w = measure(&l).0;
-        self.text_at(&l, q.x + (q.w - w) / 2., q.y + (q.h - self.content(Face::Emoji, size)) / 2., [0., 0., 0., 1.]);
+        let (x, y) = (q.x + (q.w - measure(&l).0) / 2., q.y + (q.h - self.content(Face::Emoji, size)) / 2.);
+        if self.flat_emoji(s, size, x, y + self.metric(Face::Emoji).0 * size).is_none() { self.text_at(&l, x, y, [0., 0., 0., 1.]); }
+    }
+    /// The flat drawing of an emoji, as browsers show it; Direct2D alone picks the shaded one.
+    /// None for joined emoji (families, flags), which need the full text layout.
+    fn flat_emoji(&self, s: &str, size: f32, x: f32, y: f32) -> Option<()> {
+        let mut it = s.chars().filter(|c| *c != '\u{fe0f}');
+        let (c, None) = (it.next()? as u32, it.next()) else { return None };
+        unsafe {
+            let face = self.emoji_face.get_or_init(|| {
+                let mut set = None;
+                self.dw.GetSystemFontCollection(&mut set, false).ok()?;
+                let (set, mut i, mut ok) = (set?, 0, Default::default());
+                set.FindFamilyName(w!("Segoe UI Emoji"), &mut i, &mut ok).ok()?;
+                set.GetFontFamily(i).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?.CreateFontFace().ok()
+            }).as_ref()?;
+            let mut glyph = 0;
+            face.GetGlyphIndices(&c, 1, &mut glyph).ok()?;
+            if glyph == 0 { return None }
+            let mut run = DWRITE_GLYPH_RUN { fontFace: std::mem::ManuallyDrop::new(Some(face.clone())), fontEmSize: size, glyphCount: 1, glyphIndices: &glyph, ..Default::default() };
+            let layers = self.dw.cast::<IDWriteFactory2>().and_then(|f| f.TranslateColorGlyphRun(x, y, &run, None, DWRITE_MEASURING_MODE_NATURAL, None, 0));
+            std::mem::ManuallyDrop::drop(&mut run.fontFace);
+            let layers = layers.ok()?;
+            while layers.MoveNext().ok()?.as_bool() {
+                let l = &*layers.GetCurrentRun().ok()?;
+                let k = l.runColor;
+                let ink = self.ink(if l.paletteIndex == 0xffff { [0., 0., 0., 1.] } else { [k.r, k.g, k.b, k.a] });
+                self.t().DrawGlyphRun(v((l.baselineOriginX, l.baselineOriginY)), &l.glyphRun, ink, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
+        Some(())
     }
 }
 pub fn measure(l: &IDWriteTextLayout) -> (f32, f32) {

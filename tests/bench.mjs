@@ -1,0 +1,77 @@
+// Compares two TakeNote builds on this Windows machine: start time, memory, CPU at idle and while typing.
+//   node tests/bench.mjs name=path\to\TakeNote.exe name=path\to\TakeNote.exe
+// Memory and CPU are summed over the app and every process below it (Electron helpers, WebView2).
+// WebView2 builds need the debugging port set by policy, see .github/workflows/release.yml.
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const builds = process.argv.slice(2).map((a) => a.split(/=(.*)/s));
+const PORT = 9333, RUNS = 4;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', maxBuffer: 1e8 });
+
+// the same library for both: 200 notes in 5 folders
+const appdata = path.join(process.env.APPDATA, 'TakeNote'), notes = path.join(process.env.TEMP, 'bench-notes');
+fs.rmSync(notes, { recursive: true, force: true });
+for (let i = 0; i < 200; i++) {
+  const dir = path.join(notes, `Folder ${i % 5}`); fs.mkdirSync(dir, { recursive: true });
+  const text = Array.from({ length: 30 }, (_, k) => (k % 2 ? 'A line of English text with some words' : 'سطر عربي فيه بعض الكلمات')).join('\n');
+  fs.writeFileSync(path.join(dir, `Note ${i}.tnote`), JSON.stringify({ version: 1, id: 'bench' + i, title: `Note ${i}`, text, html: text.split('\n').map((l) => `<p>${l}</p>`).join(''), created: i + 1, updated: i + 1 }));
+}
+fs.mkdirSync(appdata, { recursive: true });
+
+function usage(root) {
+  const all = JSON.parse(ps(`$p=@{}; Get-CimInstance Win32_PerfRawData_PerfProc_Process | % { $p[[int]$_.IDProcess]=[double]$_.WorkingSetPrivate }; Get-CimInstance Win32_Process | % { [pscustomobject]@{ id=$_.ProcessId; up=$_.ParentProcessId; name=$_.Name; cpu=([double]$_.KernelModeTime+[double]$_.UserModeTime)/1e4; mem=$p[[int]$_.ProcessId] } } | ConvertTo-Json -Compress`));
+  const tree = new Set([root]);
+  for (let n = 0; n !== tree.size;) { n = tree.size; for (const p of all) if (tree.has(p.up)) tree.add(p.id); }
+  const mine = all.filter((p) => tree.has(p.id) && !/conhost/i.test(p.name));
+  return { mem: mine.reduce((s, p) => s + (p.mem || 0), 0) / 1048576, cpu: mine.reduce((s, p) => s + p.cpu, 0), count: mine.length };
+}
+
+async function attach() {
+  for (let i = 0; i < 1200; i++) {
+    try {
+      const page = (await (await fetch(`http://127.0.0.1:${PORT}/json`)).json()).find((p) => p.type === 'page' && /index\.html|tauri\.localhost/.test(p.url));
+      if (page) {
+        const ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
+        let seq = 0; const calls = new Map();
+        ws.onmessage = (m) => { const d = JSON.parse(m.data); calls.get(d.id)?.(d.result); calls.delete(d.id); };
+        const send = (method, params = {}) => new Promise((r) => { calls.set(++seq, r); ws.send(JSON.stringify({ id: seq, method, params })); });
+        return { send, ev: async (c) => (await send('Runtime.evaluate', { expression: `(async()=>{${c}})()`, awaitPromise: true, returnByValue: true })).result?.value, close: () => ws.close() };
+      }
+    } catch { /* not up yet */ }
+    await sleep(25);
+  }
+  throw new Error('no page');
+}
+
+const mid = (a) => { const s = [...a].sort((x, y) => x - y); return (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2; };
+const results = {};
+for (let run = 0; run <= RUNS; run++) for (const [name, exe] of builds) {
+  fs.rmSync(path.join(appdata, 'session.json'), { force: true });
+  fs.writeFileSync(path.join(appdata, 'settings.json'), JSON.stringify({ notesDir: notes, theme: 'light', uiLanguage: 'en', checkUpdates: false, windowBounds: { x: 0, y: 0, width: 1000, height: 700 } }));
+  const t0 = performance.now();
+  const app = spawn(exe, [`--remote-debugging-port=${PORT}`], { stdio: 'ignore' });
+  const page = await attach();
+  while (!(await page.ev(`return document.querySelectorAll('.card,.fcard').length>100`))) await sleep(20);
+  const r = { start: performance.now() - t0 };
+  await sleep(12000);
+  const a = usage(app.pid), ta = performance.now();
+  await sleep(15000);
+  const b = usage(app.pid), tb = performance.now();
+  Object.assign(r, { memLibrary: b.mem, processes: b.count, cpuIdle: (b.cpu - a.cpu) / (tb - ta) * 100 });
+  // 200 real key presses, 10 per second, with autosave running
+  await page.ev(`await App.openNote('bench7');App.noteEditor().body.focus()`);
+  await sleep(1500);
+  const c = usage(app.pid), tc = performance.now();
+  for (let i = 0; i < 200; i++) { await page.send('Input.insertText', { text: i % 6 ? 'ب' : ' ' }); await sleep(100); }
+  const d = usage(app.pid), td = performance.now();
+  Object.assign(r, { cpuTyping: (d.cpu - c.cpu) / (td - tc) * 100, memNote: d.mem });
+  page.close();
+  ps(`Stop-Process -Id ${app.pid} -Force; Start-Sleep 2; Get-Process TakeNote,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1`);
+  if (run) (results[name] ??= []).push(r); // the first run only warms the disk cache
+  console.log(run ? `run ${run}` : 'warm-up', name, JSON.stringify(r, (_, v) => (typeof v === 'number' ? +v.toFixed(2) : v)));
+}
+console.log('\nmedian of ' + RUNS + ' runs (CPU: % of one core; memory: private working set, MB; start: ms)');
+console.table(Object.fromEntries(Object.entries(results).map(([n, l]) => [n, Object.fromEntries(Object.keys(l[0]).map((k) => [k, +mid(l.map((r) => r[k])).toFixed(2)]))])));

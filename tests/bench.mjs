@@ -1,4 +1,5 @@
 // Compares two TakeNote builds on this Windows machine: start time, memory, CPU at idle and while typing.
+// A file called take-note-native.exe is driven through its window instead of a debugging port. It does not save notes.
 //   node tests/bench.mjs name=path\to\TakeNote.exe name=path\to\TakeNote.exe
 // Memory and CPU are summed over the app and every process below it (Electron helpers, WebView2).
 // WebView2 builds need the debugging port set by policy, see .github/workflows/release.yml.
@@ -7,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const builds = process.argv.slice(2).map((a) => a.split(/=(.*)/s));
-const PORT = 9333, RUNS = 4;
+const PORT = 9333, RUNS = +(process.env.RUNS || 4);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8', maxBuffer: 1e8 });
 
@@ -48,31 +49,56 @@ async function attach() {
   throw new Error('no page');
 }
 
+// The native build has no web page to talk to: a PowerShell helper finds its window and sends it clicks and letters.
+function native(exe) {
+  const helper = spawn('powershell', ['-NoProfile', '-Command', '-'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = ''; const waiting = [];
+  helper.stdout.on('data', (d) => { out += d; for (let i; (i = out.indexOf('\n')) >= 0; out = out.slice(i + 1)) { const l = out.slice(0, i).trim(); if (l.startsWith('=')) waiting.shift()?.(l.slice(1)); } });
+  const run = (cmd) => new Promise((r) => { waiting.push(r); helper.stdin.write(cmd.replace(/\s*\n\s*/g, ' ') + '\n'); });
+  return {
+    ready: () => run(`Add-Type -AssemblyName System.Drawing,System.Windows.Forms; Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c,string t); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);'; '=ok'`),
+    start: async () => (await run(`$s=[Diagnostics.Stopwatch]::StartNew(); $a=Start-Process '${exe}' -PassThru; do { $h=[W.U]::FindWindow('TakeNoteNative','TakeNote - ready'); if ($h -eq 0) { Start-Sleep -Milliseconds 5 } } while ($h -eq 0 -and $s.ElapsedMilliseconds -lt 60000); "=$($a.Id) $($s.Elapsed.TotalMilliseconds) $h"`)).split(' ').map(Number),
+    open: () => run(`$xy=[IntPtr](150*65536+320); [void][W.U]::PostMessage($h,0x201,[IntPtr]1,$xy); [void][W.U]::PostMessage($h,0x202,[IntPtr]0,$xy); '=ok'`),
+    type: (c) => run(`[void][W.U]::PostMessage($h,0x102,[IntPtr]${c.charCodeAt(0)},[IntPtr]1); '=ok'`),
+    shot: (f) => run(`$b=New-Object Drawing.Bitmap 1000,700; [Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size); $b.Save('${f}'); '=ok'`),
+    close: () => helper.stdin.end(),
+  };
+}
+
 const mid = (a) => { const s = [...a].sort((x, y) => x - y); return (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2; };
 const results = {};
 for (let run = 0; run <= RUNS; run++) for (const [name, exe] of run % 2 ? builds : [...builds].reverse()) {
   fill(); // typing changes a note: every run starts from the same files
   fs.rmSync(path.join(appdata, 'session.json'), { force: true });
   fs.writeFileSync(path.join(appdata, 'settings.json'), JSON.stringify({ notesDir: notes, theme: 'light', uiLanguage: 'en', checkUpdates: false, windowBounds: { x: 0, y: 0, width: 1000, height: 700 } }));
-  const t0 = performance.now();
-  const app = spawn(exe, [`--remote-debugging-port=${PORT}`], { stdio: 'ignore' });
-  const page = await attach();
-  while (!(await page.ev(`return document.querySelectorAll('.card,.fcard').length>100`))) await sleep(20);
-  const r = { start: performance.now() - t0 };
+  const nat = /native/i.test(path.basename(exe)) && native(exe);
+  let app, page; const r = {};
+  if (nat) {
+    await nat.ready(); const [pid, ms, h] = await nat.start(); if (!h) throw new Error('no native window');
+    app = { pid }; r.start = ms;
+  } else {
+    const t0 = performance.now();
+    app = spawn(exe, [`--remote-debugging-port=${PORT}`], { stdio: 'ignore' });
+    page = await attach();
+    while (!(await page.ev(`return document.querySelectorAll('.card,.fcard').length>100`))) await sleep(20);
+    r.start = performance.now() - t0;
+  }
+  if (nat && run === 1) await nat.shot(path.resolve('native-library.png'));
   await sleep(12000);
   const a = usage(app.pid), ta = performance.now();
   await sleep(15000);
   const b = usage(app.pid), tb = performance.now();
   Object.assign(r, { memLibrary: b.mem, processes: b.count, cpuIdle: (b.cpu - a.cpu) / (tb - ta) * 100 });
   // 200 real key presses, 10 per second, with autosave running
-  await page.ev(`await App.openNote('bench7');App.noteEditor().body.focus()`);
+  if (nat) await nat.open(); else await page.ev(`await App.openNote('bench7');App.noteEditor().body.focus()`);
   await sleep(1500);
   const c = usage(app.pid), tc = performance.now();
-  for (let i = 0; i < 200; i++) { await page.send('Input.insertText', { text: i % 6 ? 'ب' : ' ' }); await sleep(100); }
+  for (let i = 0; i < 200; i++) { const text = i % 6 ? 'ب' : ' '; await (nat ? nat.type(text) : page.send('Input.insertText', { text })); await sleep(100); }
   const d = usage(app.pid), td = performance.now();
   Object.assign(r, { cpuTyping: (d.cpu - c.cpu) / (td - tc) * 100, memNote: d.mem });
-  page.close();
-  ps(`Stop-Process -Id ${app.pid} -Force; Start-Sleep 2; Get-Process TakeNote,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1`);
+  if (nat && run === 1) await nat.shot(path.resolve('native-note.png'));
+  (nat || page).close();
+  ps(`Stop-Process -Id ${app.pid} -Force; Start-Sleep 2; Get-Process TakeNote,take-note-native,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1`);
   if (run) (results[name] ??= []).push(r); // the first run only warms the disk cache
   console.log(run ? `run ${run}` : 'warm-up', name, JSON.stringify(r, (_, v) => (typeof v === 'number' ? +v.toFixed(2) : v)));
 }

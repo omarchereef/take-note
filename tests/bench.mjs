@@ -56,7 +56,7 @@ function native(exe) {
   helper.stdout.on('data', (d) => { out += d; for (let i; (i = out.indexOf('\n')) >= 0; out = out.slice(i + 1)) { const l = out.slice(0, i).trim(); if (l.startsWith('=')) waiting.shift()?.(l.slice(1)); } });
   const run = (cmd) => new Promise((r) => { waiting.push(r); helper.stdin.write(cmd.replace(/\s*\n\s*/g, ' ') + '\n'); });
   return {
-    ready: () => run(`Add-Type -AssemblyName System.Drawing,System.Windows.Forms; Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c,string t); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);'; '=ok'`),
+    ready: () => run(`Add-Type -AssemblyName System.Drawing,System.Windows.Forms; Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c,string t); [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);'; '=ok'`),
     start: async () => (await run(`$s=[Diagnostics.Stopwatch]::StartNew(); $a=Start-Process '${exe}' -PassThru; do { $h=[W.U]::FindWindow('TakeNoteNative','TakeNote - ready'); if ($h -eq 0) { Start-Sleep -Milliseconds 5 } } while ($h -eq 0 -and $s.ElapsedMilliseconds -lt 60000); "=$($a.Id) $($s.Elapsed.TotalMilliseconds) $h"`)).split(' ').map(Number),
     open: () => run(`$xy=[IntPtr](150*65536+320); [void][W.U]::PostMessage($h,0x201,[IntPtr]1,$xy); [void][W.U]::PostMessage($h,0x202,[IntPtr]0,$xy); '=ok'`),
     type: (c) => run(`[void][W.U]::PostMessage($h,0x102,[IntPtr]${c.charCodeAt(0)},[IntPtr]1); '=ok'`),

@@ -1,0 +1,397 @@
+//! One open note: cover, icon, title, text with its formatting, and typing.
+use crate::{
+    doc::{direction, Cell, Doc, Kind, Pos},
+    gfx::{measure, r, Align, Face, Gfx, R},
+    library::s,
+    look::{asset, cover, date, pattern, t, Theme},
+    ui::{Act, App},
+};
+use serde_json::Value;
+use windows::Win32::Graphics::DirectWrite::*;
+
+#[derive(Default)]
+pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, /// text box, from the top of the page
+    pub x: f32, pub y: f32, w: f32, h: f32, /// box of the whole block (background, cell)
+    area: R, number: usize }
+
+pub struct Open {
+    pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
+    width: f32, size: f32, weight: u16, line: f32, face_ready: bool, count: (usize, usize),
+}
+
+impl Open {
+    pub fn new(note: Value, settings: &Value, g: &Gfx, store: &crate::store::Store) -> Open {
+        let mut doc = Doc::from_html(s(&note, "html"));
+        for i in &mut doc.images { i.size = asset(store, &i.src).and_then(|p| g.picture_size(&p)).unwrap_or((0., 0.)); }
+        let pick = |k: &str, d: &str| note["font"][k].as_f64().or(settings[d].as_f64());
+        Open {
+            size: pick("size", "fontSize").unwrap_or(16.) as f32, weight: pick("weight", "fontWeight").unwrap_or(400.) as u16, line: settings["lineHeight"].as_f64().unwrap_or(1.7) as f32,
+            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., face_ready: true,
+        }
+    }
+    pub fn font(&self, settings: &Value) -> String { let f = s(&self.note["font"], "family"); if f.is_empty() { s(settings, "fontFamily") } else { f }.into() }
+    pub fn drop_layouts(&mut self) { self.lines.iter_mut().for_each(|l| l.layout = None); }
+    fn scale(k: Kind) -> f32 { match k { Kind::H1 => 1.6, Kind::H2 => 1.3, Kind::H3 => 1.1, Kind::Pre => 0.88, _ => 1. } }
+
+    /// Lays out changed paragraphs and places every block, like the page's CSS. `x`, `w`: the text column.
+    pub fn arrange(&mut self, g: &Gfx, c: &Theme, x: f32, top: f32, w: f32, ar: bool) {
+        if self.width != w { self.width = w; self.drop_layouts(); }
+        let em = self.size;
+        let (mut y, mut margin, mut before) = (top, 0f32, ar);
+        let (mut list_rtl, mut number) = (ar, 0);
+        let mut i = 0;
+        while i < self.doc.paras.len() {
+            if let Some(cell) = self.doc.paras[i].cell {
+                let end = (i..self.doc.paras.len()).find(|&j| self.doc.paras[j].cell.is_none_or(|k| k.table != cell.table)).unwrap_or(self.doc.paras.len());
+                y += if i == 0 { 0. } else { margin.max(0.6 * em) };
+                y = self.table(g, c, i..end, x, y, w, ar, &mut before) ;
+                margin = 0.6 * em;
+                i = end;
+                continue;
+            }
+            let p = &self.doc.paras[i];
+            let kind = p.kind;
+            let rtl = p.forced.or_else(|| direction(&p.text)).unwrap_or(before);
+            before = rtl;
+            let z = em * Self::scale(kind);
+            let list = matches!(kind, Kind::Check(_) | Kind::Bullet | Kind::Number);
+            if list && (p.first || i == 0 || !matches!(self.doc.paras[i - 1].kind, Kind::Check(_) | Kind::Bullet | Kind::Number)) { list_rtl = rtl; number = 0; }
+            if kind == Kind::Number { number += 1; }
+            let last = list && self.doc.paras.get(i + 1).is_none_or(|n| n.first || !matches!(n.kind, Kind::Check(_) | Kind::Bullet | Kind::Number));
+            let (mt, mb) = match kind {
+                Kind::Text => (0., 0.35 * z),
+                Kind::H1 | Kind::H2 => (0.6 * z, 0.3 * z),
+                Kind::H3 => (0.5 * z, 0.25 * z),
+                Kind::Check(_) | Kind::Bullet | Kind::Number => (if number <= 1 && p.first { 0.2 } else { 0.15 } * em, if last { 0.5 } else { 0.15 } * em),
+                Kind::Quote | Kind::Image(_) => (0.4 * em, 0.4 * em),
+                Kind::Callout(_) | Kind::Pre => (0.5 * z, 0.5 * z),
+                Kind::Rule => (em, em),
+            };
+            y += if i == 0 { 0. } else { margin.max(mt) };
+            margin = mb;
+            // space inside the block: at the start and end side of the line, and above/below
+            let (start, end, pad) = match kind {
+                Kind::Check(_) => (1.9 * em, 0., 0.), Kind::Quote => (3. + em, em, 0.2 * em), Kind::Callout(_) => (2.8 * em, em, 0.7 * em), Kind::Pre => (z, z, 0.8 * z), _ => (0., 0., 0.),
+            };
+            let (mut bx, mut bw) = (x, w);
+            if list {
+                let d = (if let Kind::Check(_) = kind { 0.2 } else { 1.6 } + 1.6 * p.level as f32) * em;
+                bw -= d;
+                if !list_rtl { bx += d; }
+            }
+            if let Kind::Image(n) = kind {
+                let m = &self.doc.images[n as usize];
+                let iw = m.width.unwrap_or(m.size.0).min(bw);
+                let ih = if m.size.0 > 0. { iw * m.size.1 / m.size.0 } else { 0. };
+                let ix = if rtl { bx + bw - iw } else { bx };
+                self.lines[i] = Line { rtl, x: ix, y, w: iw, h: ih, area: r(ix, y, iw, ih), ..Default::default() };
+                y += ih; i += 1;
+                continue;
+            }
+            if kind == Kind::Rule { self.lines[i] = Line { rtl, x: bx, y, w: bw, h: 1., area: r(bx, y, bw, 1.), ..Default::default() }; y += 1.; i += 1; continue }
+            let ltr = kind == Kind::Pre;
+            self.shape(g, c, i, bw - start - end, rtl && !ltr, false);
+            let l = &mut self.lines[i];
+            (l.list_rtl, l.number) = (list_rtl, number);
+            l.x = if l.rtl { bx + end } else { bx + start };
+            l.y = y + pad;
+            l.area = r(bx, y, bw, l.h + 2. * pad);
+            y += l.area.h;
+            i += 1;
+        }
+        self.content_h = y;
+    }
+
+    fn table(&mut self, g: &Gfx, c: &Theme, range: std::ops::Range<usize>, x: f32, top: f32, w: f32, ar: bool, before: &mut bool) -> f32 {
+        let em = self.size;
+        let cell = |p: usize, o: &Open| -> Cell { o.doc.paras[p].cell.unwrap() };
+        let tb = &self.doc.tables[cell(range.start, self).table as usize];
+        let (cols, header) = (tb.cols.max(1) as f32, tb.header);
+        let cw = (w - 1.) / cols;
+        let (px, py) = (0.65 * em + 0.5, 0.4 * em + 0.5);
+        let mut y = top + 0.5;
+        let mut i = range.start;
+        while i < range.end {
+            let row = cell(i, self).row;
+            let end = (i..range.end).find(|&j| cell(j, self).row != row).unwrap_or(range.end);
+            let (mut tall, mut from, mut col) = (0f32, 0f32, u16::MAX);
+            for p in i..end {
+                let k = cell(p, self);
+                if k.col != col { (col, from) = (k.col, 0.); }
+                let q = &self.doc.paras[p];
+                let rtl = q.forced.or_else(|| direction(&q.text)).unwrap_or(*before);
+                *before = rtl;
+                self.shape(g, c, p, cw - 2. * px, rtl, header && row == 0);
+                let l = &mut self.lines[p];
+                let cx = x + 0.5 + if ar { w - 1. - cw * (col + 1) as f32 } else { cw * col as f32 };
+                (l.x, l.y) = (cx + px, y + py + from);
+                l.area = r(cx, y, cw, 0.);
+                from += l.h;
+                tall = tall.max(from);
+            }
+            for p in i..end { self.lines[p].area.h = tall + 2. * py; }
+            y += tall + 2. * py;
+            i = end;
+        }
+        y + 0.5
+    }
+
+    /// Makes the text layout of a paragraph when it changed.
+    fn shape(&mut self, g: &Gfx, c: &Theme, i: usize, w: f32, rtl: bool, head: bool) {
+        let p = &self.doc.paras[i];
+        let l = &mut self.lines[i];
+        if l.layout.is_some() && l.rtl == rtl && l.w == w { return }
+        (l.rtl, l.w) = (rtl, w);
+        let z = self.size * Self::scale(p.kind);
+        let face = if p.kind == Kind::Pre { Face::Mono } else { Face::Note };
+        let weight = if matches!(p.kind, Kind::H1 | Kind::H2 | Kind::H3) { 700 } else if head { 600 } else { self.weight };
+        let Ok(t) = g.layout(&p.text, face, z, weight, z * self.line, w, rtl) else { return };
+        let all = DWRITE_TEXT_RANGE { startPosition: 0, length: p.text.len() as u32 };
+        unsafe {
+            if p.kind == Kind::Check(true) { let _ = t.SetStrikethrough(true, all); }
+            let mut a = 0;
+            while a < p.style.len() {
+                let k = p.style[a];
+                let b = p.style[a..].iter().position(|x| *x != k).map_or(p.style.len(), |n| a + n);
+                let st = &self.doc.styles[k as usize];
+                let q = DWRITE_TEXT_RANGE { startPosition: a as u32, length: (b - a) as u32 };
+                if st.bold { let _ = t.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, q); }
+                if st.italic { let _ = t.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, q); }
+                if st.underline { let _ = t.SetUnderline(true, q); }
+                if st.strike { let _ = t.SetStrikethrough(true, q); }
+                if let Some(z) = st.size { let _ = t.SetFontSize(z, q); }
+                if st.code { let _ = t.SetFontFamilyName(windows::core::w!("Consolas"), q); }
+                if let Some(b) = st.color.or(st.link.then_some(c.accent)).and_then(|c| g.brush(c).ok()) { let _ = t.SetDrawingEffect(&b, q); }
+                a = b;
+            }
+        }
+        l.h = measure(&t).1.max(z * self.line);
+        l.layout = Some(t);
+    }
+
+    /// The place in the text under a point of the page.
+    pub fn hit(&self, x: f32, y: f32) -> Pos {
+        // the nearest block, and in a table the nearest cell
+        let far = |l: &Line| { let a = l.area; ((a.y - y).max(y - a.y - a.h).max(0.), (a.x - x).max(x - a.x - a.w).max(0.), (l.y - y).max(y - l.y - l.h).max(0.)) };
+        let Some(p) = (0..self.lines.len()).min_by(|&a, &b| far(&self.lines[a]).partial_cmp(&far(&self.lines[b])).unwrap()) else { return Pos::default() };
+        let l = &self.lines[p];
+        let (mut tr, mut ins, mut m) = Default::default();
+        if let Some(t) = &l.layout { unsafe { let _ = t.HitTestPoint(x - l.x, (y - l.y).clamp(0., l.h - 1.), &mut tr, &mut ins, &mut m); } }
+        let m: DWRITE_HIT_TEST_METRICS = m;
+        Pos { p, i: (m.textPosition as usize + if tr.as_bool() { m.length as usize } else { 0 }).min(self.doc.len(p)) }
+    }
+    /// One letter (with its marks) before or after the caret.
+    pub fn step(&self, forward: bool) -> Pos {
+        let Pos { p, i } = self.doc.caret;
+        if forward && i >= self.doc.len(p) { return if p + 1 < self.doc.paras.len() { Pos { p: p + 1, i: 0 } } else { self.doc.caret } }
+        if !forward && i == 0 { return if p > 0 { Pos { p: p - 1, i: self.doc.len(p - 1) } } else { self.doc.caret } }
+        let (mut x, mut y, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
+        if let Some(t) = &self.lines[p].layout { unsafe { let _ = t.HitTestTextPosition(if forward { i } else { i - 1 } as u32, false, &mut x, &mut y, &mut m); } }
+        Pos { p, i: if forward { (m.textPosition + m.length.max(1)) as usize } else { m.textPosition as usize }.min(self.doc.len(p)) }
+    }
+    /// Caret on the page: x, y, height.
+    pub fn caret(&self) -> (f32, f32, f32) {
+        let Pos { p, i } = self.doc.caret;
+        let l = &self.lines[p];
+        let (mut x, mut y, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
+        if let Some(t) = &l.layout { unsafe { let _ = t.HitTestTextPosition(i as u32, false, &mut x, &mut y, &mut m); } }
+        (l.x + x, l.y + y, m.height.max(self.size * self.line))
+    }
+    pub fn type_text(&mut self, text: &str) {
+        let old = self.doc.paras.len();
+        let first = self.doc.insert(text);
+        let (new, last) = (self.doc.paras.len(), self.doc.caret.p);
+        let end = (last + 1 + old).saturating_sub(new).clamp(first + 1, old);
+        self.lines.splice(first..end, (first..=last).map(|_| Line::default()));
+        self.lines.resize_with(new, Line::default);
+        // a selection over several cells changed them all
+        if self.doc.paras[first].cell.is_some() { for (l, p) in self.lines.iter_mut().zip(&self.doc.paras) { if p.cell.is_some() { l.layout = None; } } }
+        self.goal_x = None;
+        self.count = self.doc.count();
+    }
+    pub fn words(&self) -> (usize, usize) { (self.count.0 + s(&self.note, "title").split_whitespace().count() * 0, self.count.1) }
+    pub fn ready(&self) -> bool { self.face_ready }
+}
+
+impl App {
+    /// The text column (x, width) and the scroll bar's room.
+    fn column(&self, q: R, scrolls: bool) -> (R, f32, f32) {
+        let full = q.w - if scrolls { 12. } else { 0. };
+        let a = r(if self.ar && scrolls { q.x + 12. } else { q.x }, q.y, full, q.h);
+        let pw = full.min(980.);
+        let pad = match self.g.size().0 { w if w <= 760. => 16., w if w <= 1000. => 28., _ => 48. };
+        (a, a.x + (full - pw) / 2. + pad, pw - 2. * pad)
+    }
+    /// Heights above the text: cover, padding, icon row, title, details. Returns where the text starts, from the top of the page.
+    fn head(&self, o: &Open) -> (f32, f32, f32, f32) {
+        let w = self.g.size().0;
+        let cover = if s(&o.note, "cover").is_empty() { 0. } else if w <= 760. { 150. } else { 200. };
+        let pad = if w <= 760. { 16. } else if w <= 1000. { 22. } else { 28. };
+        let row: f32 = match (s(&o.note, "icon").is_empty(), cover > 0.) { (false, false) => 69.6, _ => 30. };
+        let title = cover + pad + row + 4.;
+        let th = o.size * 1.75 * o.line + 8.;
+        (cover, cover + pad + row, title, title + th + 2. + 24.4 + 18.)
+    }
+    pub fn arrange_note(&self, o: &mut Open, q: R) {
+        let c = self.c.on_paper(s(&o.note, "paper"));
+        let top = self.head(o).3;
+        let scrolls = o.content_h > q.h;
+        for scrolls in [scrolls, !scrolls] {
+            let (_, x, w) = self.column(q, scrolls);
+            o.arrange(&self.g, &c, x, top, w, self.ar);
+            // the text is at least half a window high
+            o.content_h = (o.content_h.max(top + self.g.size().1 / 2.) + if self.g.size().0 <= 760. { 100. } else if self.g.size().0 <= 1000. { 110. } else { 120. }).max(q.h);
+            if (o.content_h > q.h) == scrolls { break }
+        }
+    }
+
+    pub fn paint_note(&self, o: &Open, q: R) {
+        let (g, ar, note) = (&self.g, self.ar, &o.note);
+        let paper = s(note, "paper");
+        let c = self.c.on_paper(paper);
+        let (a, x, w) = self.column(q, o.content_h > q.h);
+        g.clip(q);
+        self.clip.set(q);
+        if let Some(k) = crate::svg::color(paper) { g.fill(q, k); }
+        pattern(g, s(note, "pattern"), q, o.scroll);
+        let oy = q.y - o.scroll; // page to window
+        let (ch, row, ty, body) = self.head(o);
+        if ch > 0. && oy + ch > q.y { cover(g, &self.store, s(note, "cover"), r(a.x, oy, a.w, ch)); }
+        let col = r(x, oy, w, 0.);
+
+        // icon, and the buttons that appear while the mouse is on the page
+        let icon = s(note, "icon");
+        let mut bx = 0.;
+        if !icon.is_empty() {
+            let iw = 56. * 1.373 + 8.;
+            let b = self.at(col, 0., row - 69.6, iw, 69.6);
+            if self.hot(b, Act::Inert("icon")) { g.fill_round(b, 8., c.hover); }
+            g.emoji(icon, 56., b);
+            bx = iw + 6.;
+        }
+        if self.mouse.get().1 > oy + ch && q.has(self.mouse.get()) {
+            for (k, img, show) in [("addIcon", "", icon.is_empty()), ("addCover", "image", ch == 0.), ("paper", "paint_brush", true)] {
+                if !show { continue }
+                let label = if img.is_empty() { format!("☺ {}", t(k, ar)) } else { t(k, ar).to_string() };
+                let i = if img.is_empty() { 0. } else { 20. };
+                let bw = g.width(&label, 13., 400) + 16. + i;
+                let b = self.at(col, bx, row - 28., bw, 28.);
+                let hot = self.hot(b, Act::Inert(k));
+                if hot { g.fill_round(b, 4., c.hover); }
+                let ink = if hot { c.text2 } else { c.text3 };
+                if !img.is_empty() { g.icon(img, self.at(b, 8., 7., 14., 14.), ink); }
+                g.text(&label, Face::Ui, 13., 400, ink, self.at(b, 8. + i, 0., bw - 14. - i, 28.), self.start());
+                bx += bw + 4.;
+            }
+        }
+        let title = s(note, "title");
+        let (shown, ink) = if title.is_empty() { (t("title", ar), c.text3) } else { (title, c.text) };
+        let th = o.size * 1.75 * o.line + 8.;
+        g.text(shown, Face::Note, o.size * 1.75, 700, ink, r(x, oy + ty, w, th), self.own(shown));
+        // details
+        let my = ty + th + 2.;
+        let when = format!("{} {}", t("edited", ar), date(note["updated"].as_f64().unwrap_or(0.), true, ar));
+        let mut mx = g.width(&when, 12., 400) + 1.;
+        g.text(&when, Face::Ui, 12., 400, c.text3, self.at(col, 0., my, mx, 24.4), self.start());
+        let chip = |mx: &mut f32, img: &'static str, s: &str| {
+            let cw = g.width(s, 12., 400) + 32.;
+            let b = self.at(col, *mx + 11., my, cw, 24.4);
+            g.fill_round(b, 10., c.hover);
+            g.icon(img, self.at(b, 8., 6.2, 12., 12.), c.text3);
+            g.text(s, Face::Ui, 12., 400, c.text3, self.at(b, 24., 0., cw - 31., 24.4), self.start());
+            *mx += 12. + cw;
+        };
+        chip(&mut mx, "folder", if s(note, "folder").is_empty() { t("noFolder", ar) } else { s(note, "folder") });
+        if note["pinned"] == true { chip(&mut mx, "pin", t("pinned", ar)); }
+
+        self.paint_text(o, &c, q, oy);
+        let _ = body;
+        g.unclip();
+        self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
+        self.scrollbar(q, o.scroll, o.content_h);
+    }
+
+    fn paint_text(&self, o: &Open, c: &Theme, q: R, oy: f32) {
+        let g = &self.g;
+        let em = o.size;
+        let (a, z) = o.doc.selection();
+        let shift = |b: R| R { y: b.y + oy, ..b };
+        if o.doc.paras.len() == 1 && o.doc.paras[0].text.is_empty() {
+            let l = &o.lines[0];
+            g.text(t("body", self.ar), Face::Note, em, 400, c.text3, r(l.x, l.y + oy, l.w, l.h), self.start());
+        }
+        for (i, l) in o.lines.iter().enumerate() {
+            let area = shift(l.area);
+            if area.y > q.y + q.h || area.y + area.h < q.y { continue }
+            let p = &o.doc.paras[i];
+            // a mark at the side where the line starts
+            let mark = |d: f32, w: f32| if l.rtl { area.x + area.w - d - w } else { area.x + d };
+            let (tx, ty) = (l.x, l.y + oy);
+            let mut ink = c.text;
+            if let Some(k) = p.cell {
+                let first = i == 0 || o.doc.paras[i - 1].cell != p.cell;
+                if first {
+                    if k.row == 0 && o.doc.tables[k.table as usize].header { g.fill(area, c.hover); }
+                    g.border(R { x: area.x - 0.5, y: area.y - 0.5, w: area.w + 1., h: area.h + 1. }, 0., 1., c.stroke_strong);
+                }
+            }
+            match p.kind {
+                Kind::Check(on) => {
+                    let b = r(mark(0., 1.05 * em), area.y + 0.32 * em, 1.05 * em, 1.05 * em);
+                    self.hot(b, Act::Check(i));
+                    if on {
+                        ink = c.text3;
+                        g.fill_round(b, 4., c.accent);
+                        let k = b.w * 0.8 / 16.;
+                        let at = |x: f32, y: f32| (b.x + b.w * 0.1 + x * k, b.y + b.h * 0.1 + y * k);
+                        for (m, n) in [(at(3., 8.5), at(6., 11.5)), (at(6., 11.5), at(13., 4.5))] { g.line(m, n, 2.2 * k, [1.; 4]); }
+                    } else { g.border(b, 4., 1.5, c.text2); }
+                }
+                Kind::Bullet => { let d = em * 0.36; g.circle(if l.rtl { area.x + area.w + em * 0.72 } else { area.x - em * 0.72 }, area.y + em * o.line / 2. + em * 0.06, d / 2., c.text) }
+                Kind::Number => {
+                    let n = format!("{}.", l.number);
+                    let b = r(if l.rtl { area.x + area.w + 0.28 * em } else { area.x - 3.28 * em }, area.y, 3. * em, em * o.line);
+                    g.text(&n, Face::Note, em, o.weight, c.text, b, if l.rtl { Align::Left } else { Align::Right });
+                }
+                Kind::Quote => { ink = c.text2; g.fill(r(mark(0., 3.), area.y, 3., area.h), c.accent); }
+                Kind::Callout(n) => {
+                    g.fill_round(area, 8., c.hover);
+                    g.emoji(&o.doc.icons[n as usize], em * 1.15, r(mark(0.8 * em, em * 1.58), area.y + 0.55 * em * 1.15, em * 1.58, em * 1.15 * o.line));
+                }
+                Kind::Pre => g.fill_round(area, 8., c.hover),
+                Kind::Rule => g.fill(area, c.stroke_strong),
+                Kind::Image(n) => if let Some(f) = asset(&self.store, &o.doc.images[n as usize].src) {
+                    if g.clip_round(area, [6.; 4]).is_ok() { g.picture(&f, area, 0.5, 0.5); g.unclip_round(); }
+                    if a != z && i >= a.p && i <= z.p { g.border(R { x: area.x - 2., y: area.y - 2., w: area.w + 4., h: area.h + 4. }, 8., 2., c.accent); }
+                },
+                _ => {}
+            }
+            let Some(layout) = &l.layout else { continue };
+            let boxes = |from: usize, len: usize, f: &dyn Fn(R)| {
+                let (mut m, mut n) = ([DWRITE_HIT_TEST_METRICS::default(); 64], 0);
+                if unsafe { layout.HitTestTextRange(from as u32, len as u32, tx, ty, Some(&mut m), &mut n) }.is_ok() { for q in &m[..n as usize] { f(r(q.left, q.top, q.width, q.height)); } }
+            };
+            // highlights are as high as the letters
+            let mut k = 0;
+            while k < p.style.len() {
+                let id = p.style[k];
+                let e = p.style[k..].iter().position(|x| *x != id).map_or(p.style.len(), |n| k + n);
+                if let Some(back) = o.doc.styles[id as usize].back {
+                    let h = g.content(Face::Note, em * Open::scale(p.kind));
+                    boxes(k, e - k, &|b| g.fill(r(b.x, b.y + (b.h - h) / 2., b.w, h), back));
+                }
+                k = e;
+            }
+            if a != z && i >= a.p && i <= z.p {
+                let (from, to) = (if i == a.p { a.i } else { 0 }, if i == z.p { z.i } else { p.text.len() });
+                boxes(from, to - from, &|b| g.fill(r(b.x, b.y, b.w.max(4.), b.h), c.sel));
+            }
+            g.text_at(layout, tx, ty, ink);
+        }
+        if self.caret_on {
+            let (x, y, h) = o.caret();
+            let letters = g.content(Face::Note, em * Open::scale(o.doc.paras[o.doc.caret.p].kind));
+            if !matches!(o.doc.paras[o.doc.caret.p].kind, Kind::Image(_) | Kind::Rule) { g.fill(r(x.round() - if o.lines[o.doc.caret.p].rtl { 1. } else { 0. }, y + oy + (h - letters) / 2., 1., letters), c.accent); }
+        }
+    }
+}

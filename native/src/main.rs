@@ -4,9 +4,18 @@
 #![allow(dead_code)]
 
 mod doc;
+mod svg;
 #[path = "../../src-tauri/src/store.rs"]
 mod store;
 mod platform { pub fn hide(_: &std::path::Path) {} }
+#[cfg(windows)]
+mod gfx;
+#[cfg(windows)]
+mod library;
+#[cfg(windows)]
+mod look;
+#[cfg(windows)]
+mod note;
 #[cfg(windows)]
 mod ui;
 

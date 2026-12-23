@@ -1,394 +1,434 @@
-use crate::doc::{direction, Doc, Kind, Pos};
-use crate::store;
+//! The window: title bar with tabs, command bar, status bar, mouse and keyboard.
+use crate::{
+    doc::{direction, Kind, Pos},
+    gfx::{r, rgb, Align, Face, Gfx, R},
+    library::s,
+    look::{t, Theme, DARK, LIGHT},
+    note::Open,
+    store::Store,
+};
 use serde_json::Value;
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::{Cell, RefCell}, collections::HashSet, path::PathBuf};
 use windows::{
     core::{w, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT}},
-        System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        Graphics::{Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT}},
+        System::{Com::{CoInitializeEx, COINIT_APARTMENTTHREADED}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT},
+        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
-use windows_numerics::Vector2;
 
-const SIDE: f32 = 240.0;
-const TOP: f32 = 48.0;
-const CARD: (f32, f32) = (230.0, 150.0);
-const GAP: f32 = 14.0;
+const BAR: f32 = 40.;
+const STATUS: f32 = 28.;
+const LOGO: &[u8] = include_bytes!("../../renderer/icon.png");
 
-struct Note { id: String, title: String, preview: String, folder: String, icon: String }
-struct Line { layout: Option<IDWriteTextLayout>, h: f32, rtl: bool }
-struct Open { title: String, doc: Doc, lines: Vec<Line>, width: f32, goal_x: Option<f32> }
+#[derive(Clone, PartialEq, Debug)]
+pub enum Filter { All, Pinned, Folder(String), Group(String), Trash }
+/// What a click does. `Inert`: a button of the full app that this trial only draws.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act { Home, Tab(usize), Close(usize), Nav(Filter), Fold(String), Show(&'static str), View(&'static str), Note(String), Check(usize), OpenDir, Min, Max, Quit, Thumb, Inert(&'static str) }
 
-struct App {
-    hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, target: Option<ID2D1HwndRenderTarget>, brush: Option<ID2D1SolidColorBrush>,
-    text: IDWriteTextFormat, small: IDWriteTextFormat, bold: IDWriteTextFormat, title: IDWriteTextFormat, h2: IDWriteTextFormat,
-    notes: Vec<Note>, folders: Vec<(String, usize)>, folder: Option<String>, root: PathBuf,
-    open: Option<Open>, scroll: f32, content_h: f32, dark: bool, ar: bool, caret_on: bool, dragging: bool, high: u16, painted: bool,
+pub struct App {
+    pub g: Gfx, pub store: Store, pub settings: Value, pub notes: Vec<Value>, pub trash: Vec<Value>, pub folders: Vec<String>, pub folder_meta: Value, pub groups: Vec<Value>,
+    pub collapsed: HashSet<String>, pub filter: Filter, pub ar: bool, pub dark: bool, pub c: Theme,
+    tabs: Vec<Open>, active: Option<usize>,
+    pub scroll: Cell<f32>, pub content_h: Cell<f32>, pub view_h: Cell<f32>, pub clip: Cell<R>, pub mouse: Cell<(f32, f32)>,
+    hits: RefCell<Vec<(R, Act)>>, hovered: Option<Act>, thumb: Cell<R>, grab: Option<(f32, f32)>,
+    pub caret_on: bool, selecting: bool, high: u16, painted: bool,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
-fn rgb(c: u32) -> D2D1_COLOR_F { D2D1_COLOR_F { r: (c >> 16 & 255) as f32 / 255., g: (c >> 8 & 255) as f32 / 255., b: (c & 255) as f32 / 255., a: 1. } }
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F { D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h } }
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
-
 impl App {
-    fn new(hwnd: HWND) -> Result<App> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let f = |size: f32, weight| -> Result<IDWriteTextFormat> {
-                let f = dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ar"))?;
-                Ok(f)
-            };
-            let cfg = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("TakeNote").join("settings.json");
-            let s = std::fs::read(cfg).ok().and_then(|b| store::parse_json(&b).ok()).unwrap_or_default();
-            let root = s["notesDir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents").join("TakeNote"));
-            let dark = s["theme"] == "dark";
-            let on = windows::core::BOOL(dark as i32);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
-            let mut a = App {
-                hwnd, text: f(16., DWRITE_FONT_WEIGHT_NORMAL)?, small: f(13., DWRITE_FONT_WEIGHT_NORMAL)?, bold: f(15., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                title: f(28., DWRITE_FONT_WEIGHT_BOLD)?, h2: f(21., DWRITE_FONT_WEIGHT_SEMI_BOLD)?, d2d, dw, target: None, brush: None,
-                notes: vec![], folders: vec![], folder: None, root, open: None, scroll: 0., content_h: 0., dark, ar: s["uiLanguage"] == "ar",
-                caret_on: true, dragging: false, high: 0, painted: false,
-            };
-            a.scan();
-            Ok(a)
+    fn new(g: Gfx, store: Store) -> App {
+        let settings = store.settings();
+        let system_dark = || { let mut v = 1u32; let mut n = 4u32; unsafe { let _ = windows::Win32::System::Registry::RegGetValueW(windows::Win32::System::Registry::HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), windows::Win32::System::Registry::RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)); } v == 0 };
+        let dark = match s(&settings, "theme") { "dark" => true, "light" => false, _ => system_dark() };
+        let ar = match s(&settings, "uiLanguage") { "ar" => true, "en" => false, _ => (unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff) == 1 };
+        let mut a = App {
+            g, store, settings, notes: vec![], trash: vec![], folders: vec![], folder_meta: Value::Null, groups: vec![], collapsed: HashSet::new(), filter: Filter::All, ar, dark, c: if dark { DARK } else { LIGHT },
+            tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
+            hits: RefCell::default(), hovered: None, thumb: Cell::default(), grab: None, caret_on: true, selecting: false, high: 0, painted: false,
+        };
+        a.notes = a.store.list_notes().unwrap_or_default();
+        a.trash = a.store.list_trash();
+        a.folders = a.store.list_folders().unwrap_or_default();
+        a.folder_meta = a.store.folder_meta();
+        a.groups = a.store.groups().as_array().cloned().unwrap_or_default();
+        a
+    }
+    fn redraw(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
+
+    // ---------- helpers for drawing ----------
+    /// A box placed from the start side of `a`: the left in English, the right in Arabic.
+    pub fn at(&self, a: R, x: f32, y: f32, w: f32, h: f32) -> R { r(if self.ar { a.x + a.w - x - w } else { a.x + x }, a.y + y, w, h) }
+    pub fn start(&self) -> Align { if self.ar { Align::Right } else { Align::Left } }
+    /// Text that follows its own direction (dir="auto").
+    pub fn own(&self, s: &str) -> Align { if direction(&s.encode_utf16().collect::<Vec<_>>()) == Some(true) { Align::Right } else { Align::Left } }
+    /// Makes a box clickable. True while the mouse is on it.
+    pub fn hot(&self, q: R, act: Act) -> bool {
+        let k = self.clip.get();
+        let (x, y) = (q.x.max(k.x), q.y.max(k.y));
+        let q = r(x, y, (q.x + q.w).min(k.x + k.w) - x, (q.y + q.h).min(k.y + k.h) - y);
+        self.hits.borrow_mut().push((q, act));
+        q.has(self.mouse.get())
+    }
+    /// 0: right, 1: down, 2: left
+    pub fn chevron(&self, q: R, way: u8, c: crate::gfx::Color) {
+        let (x, y, k) = (q.x + q.w / 2., q.y + q.h / 2., q.w * 0.25);
+        let p = match way { 1 => [(-k, -k / 2.), (0., k / 2.), (k, -k / 2.)], 2 => [(k / 2., -k), (-k / 2., 0.), (k / 2., k)], _ => [(-k / 2., -k), (k / 2., 0.), (-k / 2., k)] };
+        for i in 0..2 { self.g.line((x + p[i].0, y + p[i].1), (x + p[i + 1].0, y + p[i + 1].1), 1.1, c); }
+    }
+    pub fn scrollbar(&self, q: R, scroll: f32, content: f32) {
+        if content <= q.h { return self.thumb.set(R::default()) }
+        let h = (q.h * q.h / content).max(24.);
+        let b = r(if self.ar { q.x } else { q.x + q.w - 12. }, q.y + (q.h - h) * scroll / (content - q.h), 12., h);
+        let hot = self.hot(b, Act::Thumb) || self.grab.is_some();
+        self.thumb.set(b);
+        let i = b.inset(if hot { 3. } else { 4. });
+        self.g.fill_round(i, i.w / 2., [0.502, 0.502, 0.502, if hot { 0.6 } else { 0.35 }]);
+    }
+
+    // ---------- frame ----------
+    fn bars(&self) -> (Vec<Vec<(usize, f32)>>, f32) {
+        // groups of the command bar and their widths, wrapped like CSS flex-wrap
+        let w = self.g.size().0 - 16.;
+        let menu = |k: &str| (self.g.width(t(k, self.ar), 13., 400) + 20.).max(32.);
+        let sep = if self.g.size().0 <= 1180. { 5. } else { 13. };
+        let support = if self.g.size().0 <= 1400. { 36. } else { 42. + self.g.width(t("support", self.ar), 13., 600) };
+        let items: Vec<(usize, f32)> = if self.active.is_none() { vec![(0, menu("file") + menu("view") + 2.), (9, 0.), (10, support + 34.)] } else {
+            let font = if self.g.size().0 <= 1180. { 120. } else { 150. };
+            vec![(0, menu("file") + menu("edit") + menu("view") + 4.), (1, sep), (2, font + 168.), (1, sep), (3, 202.), (1, sep), (4, 134.), (1, sep), (5, 100.), (1, sep), (6, 100.), (9, 0.), (10, support + 102.)]
+        };
+        let mut lines: Vec<Vec<(usize, f32)>> = vec![vec![]];
+        let mut used = 0.;
+        for i in items {
+            if used + i.1 > w && !lines.last().unwrap().is_empty() { lines.push(vec![]); used = 0.; }
+            used += i.1 + 2.;
+            lines.last_mut().unwrap().push(i);
         }
+        let h = lines.len() as f32 * 34. - 2. + 12.;
+        (lines, h)
     }
-
-    /// Reads titles and previews only; a note's text is loaded when it is opened.
-    fn scan(&mut self) {
-        let mut files = vec![];
-        for e in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            let (p, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-            if p.is_dir() && !name.starts_with('.') {
-                let inside: Vec<_> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|f| (f.path(), name.clone())).filter(|f| is_note(&f.0)).collect();
-                self.folders.push((name, inside.len()));
-                files.extend(inside);
-            } else if is_note(&p) { files.push((p, String::new())); }
+    fn view(&self) -> R {
+        let (w, h) = self.g.size();
+        let top = BAR + self.bars().1;
+        let foot = if self.settings["showStatusBar"] == false { 0. } else { STATUS };
+        r(0., top, w, (h - top - foot).max(1.))
+    }
+    fn paint(&mut self) {
+        if self.g.begin().is_err() { return }
+        self.hits.borrow_mut().clear();
+        let v = self.view();
+        if let Some(i) = self.active {
+            let mut o = self.tabs.swap_remove(i);
+            self.arrange_note(&mut o, v);
+            o.scroll = o.scroll.clamp(0., (o.content_h - v.h).max(0.));
+            self.tabs.push(o);
+            let n = self.tabs.len() - 1;
+            self.tabs.swap(i, n);
         }
-        let mut found: Vec<(f64, Note)> = files.into_iter().filter_map(|(p, folder)| {
-            let n = store::parse_json(&std::fs::read(&p).ok()?).ok()?;
-            let t = |k: &str| n[k].as_str().unwrap_or("");
-            Some((n["updated"].as_f64().unwrap_or(0.), Note { id: p.to_string_lossy().into_owned(), title: t("title").into(), preview: t("text").chars().take(120).collect::<String>().replace('\n', " · "), folder, icon: t("icon").into() }))
-        }).collect();
-        found.sort_by(|a, b| b.0.total_cmp(&a.0));
-        self.notes = found.into_iter().map(|n| n.1).collect();
-        self.folders.sort();
+        let (w, h) = self.g.size();
+        self.g.fill(r(0., 0., w, h), self.c.layer);
+        self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - v.h).max(0.)));
+        match self.active { Some(i) => self.paint_note(&self.tabs[i], v), None => self.paint_library(v) }
+        self.paint_title(w);
+        self.paint_commands(w);
+        if v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
+        if !self.g.end() { self.lost(); return self.redraw(); }
+        if !self.painted { self.painted = true; unsafe { let _ = SetWindowTextW(self.g.hwnd, w!("TakeNote - ready")); } }
     }
-    fn shown(&self) -> Vec<usize> { (0..self.notes.len()).filter(|&i| self.folder.as_ref().is_none_or(|f| *f == self.notes[i].folder)).collect() }
+    fn lost(&mut self) { self.g.reset(); for o in &mut self.tabs { o.drop_layouts(); } }
 
-    fn open(&mut self, i: usize) {
-        let n: Value = std::fs::read(&self.notes[i].id).ok().and_then(|b| store::parse_json(&b).ok()).unwrap_or_default();
-        let doc = Doc::from_html(n["html"].as_str().unwrap_or(""));
-        let lines = doc.paras.iter().map(|_| Line { layout: None, h: 26., rtl: false }).collect();
-        self.open = Some(Open { title: self.notes[i].title.clone(), doc, lines, width: 0., goal_x: None });
-        self.scroll = 0.;
-        self.redraw();
-    }
-    fn redraw(&self) { unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); } }
-
-    fn size(&self) -> (f32, f32) {
-        let mut r = RECT::default();
-        let dpi = unsafe { let _ = GetClientRect(self.hwnd, &mut r); GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.;
-        (r.right as f32 / dpi, r.bottom as f32 / dpi)
-    }
-    fn page(&self) -> (f32, f32) { let (w, _) = self.size(); let pw = (w - 80.).clamp(200., 860.); ((w - pw) / 2., pw) }
-
-    fn layout(&self, s: &[u16], f: &IDWriteTextFormat, w: f32, rtl: bool) -> Result<IDWriteTextLayout> {
-        unsafe {
-            let l = self.dw.CreateTextLayout(s, f, w.max(1.), 1e6)?;
-            l.SetReadingDirection(if rtl { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT })?;
-            Ok(l)
-        }
-    }
-
-    /// Lays out changed paragraphs; everything else keeps its layout.
-    fn arrange(&mut self) -> Result<()> {
-        let (_, w) = self.page();
-        let Some(mut o) = self.open.take() else { return Ok(()) };
-        if o.width != w { o.width = w; o.lines.iter_mut().for_each(|l| l.layout = None); }
-        let mut before = self.ar;
-        for (p, l) in o.doc.paras.iter().zip(o.lines.iter_mut()) {
-            // digits or emoji alone follow the paragraph above
-            let rtl = direction(&p.text).unwrap_or(before);
-            before = rtl;
-            if l.layout.is_none() || l.rtl != rtl {
-                l.rtl = rtl;
-                let f = match p.kind { Kind::H1 => &self.title, Kind::H2 => &self.h2, _ => &self.text };
-                let t = self.layout(&p.text, f, w - indent(p.kind), rtl)?;
-                let mut m = DWRITE_TEXT_METRICS::default();
-                unsafe { t.GetMetrics(&mut m)?; }
-                l.h = m.height.max(20.) + 8.;
-                l.layout = Some(t);
+    fn paint_title(&self, w: f32) {
+        let (g, c, ar) = (&self.g, &self.c, self.ar);
+        g.fill(r(0., 0., w, BAR), c.bg);
+        g.embedded("logo", LOGO, r(13., 11., 18., 18.));
+        // tabs are placed left to right in both languages
+        let tab = |x: f32, w: f32, on: bool, act: Act| {
+            let b = r(x, 6., w, 34.);
+            let hot = self.hot(b, act);
+            if on {
+                g.clip(r(x - 2., 0., w + 4., 40.));
+                g.fill_round(r(x - 1., 5., w + 2., 50.), 9., c.stroke);
+                g.fill_round(r(x, 6., w, 50.), 8., c.layer);
+                g.unclip();
+            } else if hot { g.clip(b); g.fill_round(r(x, 6., w, 50.), 8., c.hover); g.unclip(); }
+            if on { c.text } else { c.text2 }
+        };
+        let faded = |k: [f32; 4]| [k[0], k[1], k[2], 0.85];
+        let home = t("notes", ar);
+        let tw = g.width(home, 12.5, 400);
+        let ink = tab(44., tw + 52., self.active.is_none(), Act::Home);
+        g.icon("notebook", r(58., 15., 16., 16.), faded(ink));
+        g.text(home, Face::Ui, 12.5, 400, ink, r(82., 15., tw + 2., 16.), Align::Left);
+        let mut x = 44. + tw + 52.;
+        let titles: Vec<&str> = self.tabs.iter().map(|o| { let n = s(&o.note, "title"); if n.is_empty() { t("untitled", ar) } else { n } }).collect();
+        if !titles.is_empty() {
+            // as wide as their titles together, shared equally
+            let sum: f32 = titles.iter().map(|n| (g.width(n, 12.5, 400) + 74.).min(220.)).sum();
+            let room = (w - 140. - 44. - x - 2. * titles.len() as f32).max(60.);
+            let each = (sum.min(room) / titles.len() as f32).clamp(60., 220.);
+            for (i, title) in titles.iter().enumerate() {
+                x += 2.;
+                let ink = tab(x, each, self.active == Some(i), Act::Tab(i));
+                g.icon("note", r(x + 12., 15., 16., 16.), faded(ink));
+                g.text(title, Face::Ui, 12.5, 400, ink, r(x + 36., 15., each - 73., 16.), self.own(title));
+                let b = r(x + each - 30., 11., 24., 24.);
+                if self.hot(b, Act::Close(i)) { g.fill_round(b, 4., c.hover); }
+                g.icon("dismiss", b.inset(6.), [ink[0], ink[1], ink[2], 0.8]);
+                x += each;
             }
         }
-        self.content_h = 90. + o.lines.iter().map(|l| l.h).sum::<f32>() + 200.;
-        self.open = Some(o);
-        Ok(())
-    }
-
-    fn paint(&mut self) -> Result<()> {
-        self.arrange()?;
-        unsafe {
-            if self.target.is_none() {
-                let mut r = RECT::default();
-                GetClientRect(self.hwnd, &mut r)?;
-                let dpi = GetDpiForWindow(self.hwnd) as f32;
-                let t = self.d2d.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: r.right as u32, height: r.bottom as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_NONE },
-                )?;
-                self.brush = Some(t.CreateSolidColorBrush(&rgb(0), None)?);
-                self.target = Some(t);
+        let b = r(x + 4., 6., 36., 32.);
+        if self.hot(b, Act::Inert("new")) { g.fill_round(b, 6., c.hover); }
+        g.icon("add", r(b.x + 10., 14., 16., 16.), c.text);
+        // window buttons
+        for (i, act) in [Act::Min, Act::Max, Act::Quit].into_iter().enumerate() {
+            let b = r(w - 138. + i as f32 * 46., 0., 46., 32.);
+            let hot = self.hot(b, act.clone());
+            if hot { g.fill(b, if act == Act::Quit { rgb(0xc42b1c) } else { c.hover }); }
+            let ink = if hot && act == Act::Quit { [1.; 4] } else { c.text };
+            let (x, y) = (b.x + 18., 11.);
+            match act {
+                Act::Min => g.fill(r(x, y + 5., 10., 1.), ink),
+                Act::Max if unsafe { IsZoomed(g.hwnd) }.as_bool() => { g.border(r(x, y + 2., 8., 8.), 1.5, 1., ink); g.line((x + 2.5, y + 0.5), (x + 9.5, y + 0.5), 1., ink); g.line((x + 9.5, y + 0.5), (x + 9.5, y + 7.5), 1., ink); }
+                Act::Max => g.border(r(x, y, 10., 10.), 1.5, 1., ink),
+                _ => { g.line((x, y), (x + 10., y + 10.), 1., ink); g.line((x + 10., y), (x, y + 10.), 1., ink); }
             }
-            let (t, b) = (self.target.clone().unwrap(), self.brush.clone().unwrap());
-            t.BeginDraw();
-            let c = if self.dark { [0x272727, 0x202020, 0xffffff, 0xa8a8a8, 0x333333, 0x60cdff] } else { [0xfbfbfb, 0xf3f3f3, 0x1a1a1a, 0x707070, 0xffffff, 0x005fb8] };
-            t.Clear(Some(&rgb(c[0])));
-            if self.open.is_some() { self.paint_note(&t, &b, c)?; } else { self.paint_library(&t, &b, c)?; }
-            if t.EndDraw(None, None).is_err() { self.target = None; self.redraw(); }
-            if !self.painted { self.painted = true; let _ = SetWindowTextW(self.hwnd, w!("TakeNote - ready")); }
         }
-        Ok(())
-    }
-    unsafe fn put(&self, t: &ID2D1HwndRenderTarget, b: &ID2D1SolidColorBrush, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, color: u32) -> Result<()> {
-        let u = wide(s);
-        let l = self.layout(&u, f, r.right - r.left, direction(&u).unwrap_or(self.ar))?;
-        l.SetMaxHeight(r.bottom - r.top)?;
-        b.SetColor(&rgb(color));
-        t.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        Ok(())
-    }
-    fn columns(&self) -> usize { (((self.size().0 - SIDE - 2. * 28. + GAP) / (CARD.0 + GAP)) as usize).max(1) }
-
-    unsafe fn paint_library(&mut self, t: &ID2D1HwndRenderTarget, b: &ID2D1SolidColorBrush, c: [u32; 6]) -> Result<()> {
-        let (w, h) = self.size();
-        let x0 = if self.ar { 28. } else { SIDE + 28. };
-        let shown = self.shown();
-        let cols = self.columns();
-        self.content_h = 90. + shown.len().div_ceil(cols) as f32 * (CARD.1 + GAP);
-        for (n, &i) in shown.iter().enumerate() {
-            let (col, row) = (if self.ar { cols - 1 - n % cols } else { n % cols }, n / cols);
-            let (x, y) = (x0 + col as f32 * (CARD.0 + GAP), 84. + row as f32 * (CARD.1 + GAP) - self.scroll);
-            if y > h || y + CARD.1 < 0. { continue }
-            let r = D2D1_ROUNDED_RECT { rect: rect(x, y, CARD.0, CARD.1), radiusX: 8., radiusY: 8. };
-            b.SetColor(&rgb(c[4])); t.FillRoundedRectangle(&r, b);
-            b.SetColor(&rgb(if self.dark { 0x3d3d3d } else { 0xe5e5e5 })); t.DrawRoundedRectangle(&r, b, 1., None);
-            let note = &self.notes[i];
-            let title = format!("{} {}", note.icon, note.title);
-            self.put(t, b, title.trim(), &self.bold, rect(x + 14., y + 12., CARD.0 - 28., 22.), c[2])?;
-            self.put(t, b, &note.preview, &self.small, rect(x + 14., y + 40., CARD.0 - 28., 72.), c[3])?;
-            self.put(t, b, &note.folder, &self.small, rect(x + 14., y + CARD.1 - 28., CARD.0 - 28., 20.), c[5])?;
-        }
-        b.SetColor(&rgb(c[0])); t.FillRectangle(&rect(x0 - 28., 0., w - SIDE, 76.), b);
-        let head = self.folder.clone().unwrap_or(if self.ar { "كل الملاحظات" } else { "All notes" }.into());
-        self.put(t, b, &head, &self.title, rect(x0, 22., w - SIDE - 56., 44.), c[2])?;
-        let sx = if self.ar { w - SIDE } else { 0. };
-        b.SetColor(&rgb(c[1])); t.FillRectangle(&rect(sx, 0., SIDE, h), b);
-        for (n, (name, count)) in std::iter::once((None, self.notes.len())).chain(self.folders.iter().map(|f| (Some(f.0.clone()), f.1))).enumerate() {
-            let y = 20. + n as f32 * 40.;
-            if self.folder == name {
-                b.SetColor(&rgb(if self.dark { 0x333333 } else { 0xe6e6e6 }));
-                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(sx + 6., y, SIDE - 12., 36.), radiusX: 5., radiusY: 5. }, b);
-            }
-            let label = name.unwrap_or(if self.ar { "كل الملاحظات" } else { "All notes" }.into());
-            self.put(t, b, &format!("{label}  ({count})"), &self.bold, rect(sx + 18., y + 7., SIDE - 36., 24.), c[2])?;
-        }
-        Ok(())
     }
 
-    unsafe fn paint_note(&mut self, t: &ID2D1HwndRenderTarget, b: &ID2D1SolidColorBrush, c: [u32; 6]) -> Result<()> {
-        let (x, w) = self.page();
-        let h = self.size().1;
-        let o = self.open.as_ref().unwrap();
-        self.put(t, b, &o.title, &self.title, rect(x, TOP - self.scroll + 10., w, 44.), c[2])?;
-        let (a, z) = o.doc.selection();
-        let mut y = TOP + 66. - self.scroll;
-        for (p, l) in o.lines.iter().enumerate() {
-            if y + l.h > 0. && y < h {
-                let Some(layout) = &l.layout else { continue };
-                let para = &o.doc.paras[p];
-                let tx = x + if l.rtl { 0. } else { indent(para.kind) };
-                if a != z && p >= a.p && p <= z.p {
-                    let (from, to) = (if p == a.p { a.i } else { 0 }, if p == z.p { z.i } else { para.text.len() });
-                    let mut m = [DWRITE_HIT_TEST_METRICS::default(); 32];
-                    let mut n = 0;
-                    if layout.HitTestTextRange(from as u32, (to - from) as u32, tx, y, Some(&mut m), &mut n).is_ok() {
-                        b.SetColor(&rgb(if self.dark { 0x26566b } else { 0xb3d7f5 }));
-                        for q in &m[..n as usize] { t.FillRectangle(&rect(q.left, q.top, q.width.max(4.), q.height), b); }
+    fn paint_commands(&self, w: f32) {
+        let (g, c, ar) = (&self.g, &self.c, self.ar);
+        let (lines, h) = self.bars();
+        let bar = r(0., BAR, w, h);
+        g.fill(bar, c.layer);
+        g.fill(r(0., BAR, w, 1.), c.stroke);
+        g.fill(r(0., BAR + h - 1., w, 1.), c.stroke);
+        let button = |x: f32, y: f32, icon: &'static str, on: bool| {
+            let b = self.at(bar, x, y, 32., 32.);
+            let hot = self.hot(b, Act::Inert(icon));
+            if on { g.fill_round(b, 4., c.accent_soft); } else if hot { g.fill_round(b, 4., c.hover); }
+            g.icon(icon, b.inset(8.), if on { c.accent } else { c.text });
+            b
+        };
+        for (n, line) in lines.iter().enumerate() {
+            let y = 6. + n as f32 * 34.;
+            let mut x = 8.;
+            for &(kind, iw) in line {
+                match kind {
+                    0 => { let mut mx = x; for k in ["file", "edit", "view"] {
+                        if k == "edit" && self.active.is_none() { continue }
+                        let mw = (g.width(t(k, ar), 13., 400) + 20.).max(32.);
+                        let b = self.at(bar, mx, y, mw, 32.);
+                        if self.hot(b, Act::Inert(k)) { g.fill_round(b, 4., c.hover); }
+                        g.text(t(k, ar), Face::Ui, 13., 400, c.text, b, Align::Center);
+                        mx += mw + 2.;
+                    } }
+                    1 => g.fill(self.at(bar, x + (iw - 1.) / 2., y + 6., 1., 20.), c.stroke_strong),
+                    2 => {
+                        let Some(o) = self.active.map(|i| &self.tabs[i]) else { continue };
+                        let font = o.font(&self.settings);
+                        let pick = |k: &str, d: &str| o.note["font"][k].as_f64().or(self.settings[d].as_f64()).unwrap_or(400.);
+                        let weight = t(&format!("w{}", pick("weight", "fontWeight")), ar);
+                        let mut sx = x;
+                        for (label, sw, id) in [(if font == "TN Plex Arabic" { t("plex", ar).to_string() } else { font }, iw - 168., "font"), (weight.to_string(), 100., "weight"), (pick("size", "fontSize").to_string(), 64., "size")] {
+                            let b = self.at(bar, sx, y + 1., sw, 30.);
+                            self.hot(b, Act::Inert(id));
+                            g.fill_round(b, 4., c.layer2);
+                            g.border(b, 4., 1., c.stroke);
+                            g.fill(r(b.x + 3., b.y + 29., b.w - 6., 1.), c.stroke_strong);
+                            // long names are cut at the arrow, on the end side
+                            let q = self.at(b, 11., 0., sw - 32., 30.);
+                            g.clip(q);
+                            let fw = g.width(&label, 13., 400) + 2.;
+                            g.text(&label, Face::Ui, 13., 400, c.text, self.at(b, 11., 0., fw.max(q.w), 30.), self.start());
+                            g.unclip();
+                            let a = self.at(b, sw - 17., 11., 10., 8.);
+                            let (ax, ay) = (a.x, a.y);
+                            g.line((ax + 1.5, ay + 2.2), (ax + 5., ay + 5.7), 1.8, c.text); g.line((ax + 5., ay + 5.7), (ax + 8.5, ay + 2.2), 1.8, c.text);
+                            sx += sw + 2.;
+                        }
                     }
-                }
-                let mark = if l.rtl { x + w - 20. } else { x };
-                match para.kind {
-                    Kind::Check(on) => {
-                        let r = D2D1_ROUNDED_RECT { rect: rect(mark + 2., y + 3., 16., 16.), radiusX: 3., radiusY: 3. };
-                        b.SetColor(&rgb(if on { c[5] } else { c[3] }));
-                        if on {
-                            t.FillRoundedRectangle(&r, b); b.SetColor(&rgb(c[0]));
-                            t.DrawLine(Vector2 { X: mark + 6., Y: y + 11. }, Vector2 { X: mark + 9., Y: y + 14. }, b, 1.6, None);
-                            t.DrawLine(Vector2 { X: mark + 9., Y: y + 14. }, Vector2 { X: mark + 14., Y: y + 8. }, b, 1.6, None);
-                        } else { t.DrawRoundedRectangle(&r, b, 1.2, None) }
+                    3 => for (i, k) in ["text_bold", "text_italic", "text_underline", "text_strikethrough", "color", "highlight"].into_iter().enumerate() {
+                        let on = self.active.is_some_and(|a| { let o = &self.tabs[a]; let st = o.doc.style_at(o.doc.caret); match i { 0 => st.bold || matches!(o.doc.paras[o.doc.caret.p].kind, Kind::H1 | Kind::H2 | Kind::H3), 1 => st.italic, 2 => st.underline, 3 => st.strike, _ => false } });
+                        let b = button(x + i as f32 * 34., y, k, on);
+                        if i > 3 { g.fill_round(r(b.x + 8., b.y + 25., 16., 3.), 1.5, if i == 4 { rgb(0xe81123) } else { rgb(0xffeb00) }); }
+                    },
+                    4..=6 => {
+                        let set: &[&'static str] = match kind { 4 => &["text_font_size", "text_bullet_list_ltr", "text_number_list_ltr", "task_list_ltr"], 5 => &["text_paragraph_direction", "text_paragraph_direction_left", "text_paragraph_direction_right"], _ => &["image", "inking_tool", "paint_brush"] };
+                        for (i, k) in set.iter().enumerate() { button(x + i as f32 * 34., y, k, kind == 5 && i == 0); }
                     }
-                    Kind::Bullet => { b.SetColor(&rgb(c[2])); t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: mark + 10., Y: y + 12. }, radiusX: 2.5, radiusY: 2.5 }, b) }
-                    Kind::Quote => { b.SetColor(&rgb(c[5])); t.FillRectangle(&rect(if l.rtl { x + w - 3. } else { x }, y, 3., l.h - 6.), b) }
+                    10 => {
+                        let mut x = w - 8. - iw;
+                        if self.active.is_some() { button(x, y, "search", false); button(x + 34., y, "pin", false); x += 68.; }
+                        let sw = iw - 34. - if self.active.is_some() { 68. } else { 0. };
+                        let b = self.at(bar, x, y, sw, 32.);
+                        if self.hot(b, Act::Inert("support")) { g.fill_round(b, 4., crate::gfx::rgba(0xe8557a, 0.1)); }
+                        g.icon("heart_filled", self.at(b, 10., 8., 16., 16.), rgb(0xe8557a));
+                        if sw > 36. { g.text(t("support", ar), Face::Ui, 13., 600, rgb(0xe8557a), self.at(b, 32., 0., sw - 41., 32.), self.start()); }
+                        button(x + sw + 2., y, "settings", false);
+                    }
                     _ => {}
                 }
-                b.SetColor(&rgb(c[2]));
-                t.DrawTextLayout(Vector2 { X: tx, Y: y }, layout, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                if p == o.doc.caret.p && self.caret_on {
-                    let (mut cx, mut cy, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
-                    layout.HitTestTextPosition(o.doc.caret.i as u32, false, &mut cx, &mut cy, &mut m)?;
-                    t.FillRectangle(&rect((tx + cx - 0.75).min(x + w - 1.5), y + cy, 1.5, m.height.max(20.)), b);
-                }
+                x += iw + 2.;
             }
-            y += l.h;
         }
-        b.SetColor(&rgb(c[1])); t.FillRectangle(&rect(0., 0., self.size().0, TOP - 4.), b);
-        let (sw, _) = self.size();
-        self.put(t, b, if self.ar { "→  الملاحظات" } else { "←  Notes" }, &self.bold, rect(16., 11., sw - 32., 24.), c[2])
     }
 
-    fn at(&self, x: f32, y: f32) -> Pos {
-        let (px, _) = self.page();
-        let o = self.open.as_ref().unwrap();
-        let mut top = TOP + 66. - self.scroll;
-        for (p, l) in o.lines.iter().enumerate() {
-            if y < top + l.h || p + 1 == o.lines.len() {
-                let (mut tr, mut ins, mut m) = Default::default();
-                let tx = px + if l.rtl { 0. } else { indent(o.doc.paras[p].kind) };
-                if let Some(t) = &l.layout { unsafe { let _ = t.HitTestPoint(x - tx, (y - top).max(0.), &mut tr, &mut ins, &mut m); } }
-                let m: DWRITE_HIT_TEST_METRICS = m;
-                return Pos { p, i: (m.textPosition as usize + if tr.as_bool() { m.length as usize } else { 0 }).min(o.doc.len(p)) };
-            }
-            top += l.h;
+    fn paint_status(&self, q: R) {
+        let (g, c, ar) = (&self.g, &self.c, self.ar);
+        g.fill(q, c.layer);
+        g.fill(r(q.x, q.y, q.w, 1.), c.stroke);
+        let put = |x: &mut f32, s: &str| { let w = g.width(s, 12., 400); g.text(s, Face::Ui, 12., 400, c.text2, self.at(q, *x, 1., w + 1., 27.), self.start()); *x += w + 18.; };
+        let mut x = 14.;
+        let Some(o) = self.active.map(|i| &self.tabs[i]) else { return put(&mut x, &format!("{} {}", self.notes.len(), t("notes", ar))) };
+        let (words, chars) = o.words();
+        put(&mut x, &format!("{words} {}", t("words", ar)));
+        put(&mut x, &format!("{chars} {}", t("chars", ar)));
+        let right = [t("saved", ar), if ar { "100%" } else { "Auto" }, if ar { "Auto" } else { "100%" }];
+        let mut x = q.w - 14. - right.iter().map(|s| g.width(s, 12., 400) + 18.).sum::<f32>();
+        for s in right { put(&mut x, s); }
+    }
+
+    // ---------- actions ----------
+    fn open_note(&mut self, id: &str) {
+        if let Some(i) = self.tabs.iter().position(|o| s(&o.note, "id") == id) { self.activate(Some(i)); return }
+        let Ok(Some(n)) = self.store.read_note(id) else { return };
+        let o = Open::new(n, &self.settings, &self.g, &self.store);
+        self.tabs.push(o);
+        self.activate(Some(self.tabs.len() - 1));
+    }
+    fn activate(&mut self, i: Option<usize>) {
+        self.active = i;
+        self.caret_on = i.is_some();
+        unsafe {
+            if let Some(i) = i {
+                let f = self.tabs[i].font(&self.settings);
+                if self.g.note.as_ref().is_none_or(|n| n.to_string() != f) { self.g.set_note_font(&f); self.tabs[i].drop_layouts(); }
+                SetTimer(Some(self.g.hwnd), 1, GetCaretBlinkTime().clamp(200, 2000), None);
+            } else { let _ = KillTimer(Some(self.g.hwnd), 1); }
         }
-        Pos::default()
+        self.redraw();
     }
-    /// One letter (with its marks) before or after the caret.
-    fn step(&self, forward: bool) -> Pos {
-        let o = self.open.as_ref().unwrap();
-        let Pos { p, i } = o.doc.caret;
-        if forward && i >= o.doc.len(p) { return if p + 1 < o.doc.paras.len() { Pos { p: p + 1, i: 0 } } else { o.doc.caret } }
-        if !forward && i == 0 { return if p > 0 { Pos { p: p - 1, i: o.doc.len(p - 1) } } else { o.doc.caret } }
-        let (mut x, mut y, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
-        if let Some(t) = &o.lines[p].layout { unsafe { let _ = t.HitTestTextPosition(if forward { i } else { i - 1 } as u32, false, &mut x, &mut y, &mut m); } }
-        Pos { p, i: if forward { (m.textPosition + m.length.max(1)) as usize } else { m.textPosition as usize }.min(o.doc.len(p)) }
+    fn run(&mut self, act: Act) {
+        let h = self.g.hwnd;
+        match act {
+            Act::Home => self.activate(None),
+            Act::Tab(i) => self.activate(Some(i)),
+            Act::Close(i) => { self.tabs.remove(i); let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) }); self.activate(next); }
+            Act::Nav(f) => { self.filter = f; self.scroll.set(0.); }
+            Act::Fold(g) => if !self.collapsed.remove(&g) { self.collapsed.insert(g); },
+            // kept in memory only: this trial does not write settings
+            Act::Show(v) => self.settings["libraryShow"] = v.into(),
+            Act::View(v) => self.settings["libraryView"] = v.into(),
+            Act::Note(id) => if self.filter != Filter::Trash { self.open_note(&id) },
+            Act::Check(i) => { let o = &mut self.tabs[self.active.unwrap()]; if let Kind::Check(on) = o.doc.paras[i].kind { o.doc.paras[i].kind = Kind::Check(!on); o.drop_layouts(); } }
+            Act::OpenDir => unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(self.store.root()), None, None, SW_SHOWNORMAL); },
+            Act::Min => unsafe { let _ = ShowWindow(h, SW_MINIMIZE); },
+            Act::Max => unsafe { let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
+            Act::Quit => unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+            Act::Thumb => self.grab = Some((self.mouse.get().1, self.scroll_now())),
+            Act::Inert(_) => {}
+        }
+        self.redraw();
     }
-    fn caret_xy(&self) -> (f32, f32, f32) {
-        let (px, _) = self.page();
-        let o = self.open.as_ref().unwrap();
-        let Pos { p, i } = o.doc.caret;
-        let top = TOP + 66. - self.scroll + o.lines[..p].iter().map(|l| l.h).sum::<f32>();
-        let (mut x, mut y, mut m) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
-        let l = &o.lines[p];
-        if let Some(t) = &l.layout { unsafe { let _ = t.HitTestTextPosition(i as u32, false, &mut x, &mut y, &mut m); } }
-        (px + x + if l.rtl { 0. } else { indent(o.doc.paras[p].kind) }, top + y, m.height.max(20.))
+    fn scroll_now(&self) -> f32 { self.active.map_or(self.scroll.get(), |i| self.tabs[i].scroll) }
+    fn scroll_to(&mut self, y: f32) {
+        let h = self.view().h;
+        match self.active { Some(i) => { let o = &mut self.tabs[i]; o.scroll = y.clamp(0., (o.content_h - h).max(0.)) } None => self.scroll.set(y.clamp(0., (self.content_h.get() - h).max(0.))) }
+        self.redraw();
     }
-    /// After an edit: paragraphs before and after the changed ones keep their layouts.
-    fn changed(&mut self, first: usize, old_len: usize) {
-        let o = self.open.as_mut().unwrap();
-        let (new_len, last) = (o.doc.paras.len(), o.doc.caret.p);
-        let fresh = |_| Line { layout: None, h: 26., rtl: false };
-        let end = (last + 1 + old_len).saturating_sub(new_len).clamp(first + 1, old_len);
-        o.lines.splice(first..end, (first..=last).map(fresh));
-        o.lines.resize_with(new_len, || fresh(0));
-        o.goal_x = None;
+    fn under(&self, p: (f32, f32)) -> Option<Act> { self.hits.borrow().iter().rev().find(|h| h.0.has(p)).map(|h| h.1.clone()) }
+
+    fn down(&mut self, p: (f32, f32)) {
+        self.mouse.set(p);
+        unsafe { SetCapture(self.g.hwnd); }
+        if let Some(a) = self.under(p) { return self.run(a) }
+        let v = self.view();
+        if let (Some(i), true) = (self.active, v.has(p)) {
+            let to = self.tabs[i].hit(p.0, p.1 - v.y + self.tabs[i].scroll);
+            self.selecting = true;
+            self.go(to, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+        }
+    }
+    fn moved(&mut self, p: (f32, f32)) {
+        self.mouse.set(p);
+        let v = self.view();
+        if let Some((y, from)) = self.grab {
+            let content = self.active.map_or(self.content_h.get(), |i| self.tabs[i].content_h);
+            return self.scroll_to(from + (p.1 - y) * (content - v.h) / (v.h - self.thumb.get().h).max(1.));
+        }
+        if let (true, Some(i)) = (self.selecting, self.active) {
+            let to = self.tabs[i].hit(p.0, p.1 - v.y + self.tabs[i].scroll);
+            if to != self.tabs[i].doc.caret { self.go(to, true); }
+            return;
+        }
+        let now = self.under(p).or(v.has(p).then_some(Act::Inert("page")));
+        if now != self.hovered { self.hovered = now; self.redraw(); }
+    }
+    fn up(&mut self) { self.selecting = false; if self.grab.take().is_some() { self.redraw(); } unsafe { let _ = ReleaseCapture(); } }
+
+    // ---------- typing ----------
+    fn go(&mut self, to: Pos, keep: bool) {
+        let Some(i) = self.active else { return };
+        let d = &mut self.tabs[i].doc;
+        d.caret = to;
+        if !keep { d.anchor = to; }
         self.reveal();
     }
     fn reveal(&mut self) {
-        let _ = self.arrange();
-        let h = self.size().1;
-        let (_, y, ch) = self.caret_xy();
-        if y < TOP + 10. { self.scroll = (self.scroll - (TOP + 10. - y)).max(0.) } else if y + ch > h - 20. { self.scroll += y + ch - h + 20. }
+        let Some(i) = self.active else { return };
+        let v = self.view();
+        let mut o = self.tabs.remove(i);
+        self.arrange_note(&mut o, v);
+        let (_, y, h) = o.caret();
+        if y < o.scroll + 8. { o.scroll = (y - 8.).max(0.) } else if y + h > o.scroll + v.h - 8. { o.scroll = y + h - v.h + 8. }
+        self.tabs.insert(i, o);
         self.caret_on = true;
-        unsafe { SetTimer(Some(self.hwnd), 1, GetCaretBlinkTime().clamp(200, 2000), None); }
+        unsafe { SetTimer(Some(self.g.hwnd), 1, GetCaretBlinkTime().clamp(200, 2000), None); }
         self.redraw();
     }
-    fn type_text(&mut self, s: &str) {
-        let Some(o) = self.open.as_mut() else { return };
-        let n = o.doc.paras.len();
-        let first = o.doc.insert(s);
-        self.changed(first, n);
-    }
-    fn go(&mut self, to: Pos, keep: bool) {
-        let o = self.open.as_mut().unwrap();
-        o.doc.caret = to;
-        if !keep { o.doc.anchor = to; }
-        self.reveal();
-    }
+    fn type_text(&mut self, text: &str) { if let Some(i) = self.active { self.tabs[i].type_text(text); self.reveal(); } }
     fn key(&mut self, vk: VIRTUAL_KEY) {
-        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
-        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-        if self.open.is_none() { return }
-        if vk == VK_ESCAPE { self.open = None; self.scroll = 0.; unsafe { let _ = KillTimer(Some(self.hwnd), 1); } return self.redraw(); }
-        let o = self.open.as_ref().unwrap();
+        let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
+        let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
+        let page = self.view().h - 40.;
+        let Some(n) = self.active else {
+            match vk { VK_NEXT => self.scroll_to(self.scroll_now() + page), VK_PRIOR => self.scroll_to(self.scroll_now() - page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), _ => {} }
+            return;
+        };
+        if ctrl && vk == VK_W { return self.run(Act::Close(n)) }
+        let o = &mut self.tabs[n];
         let caret = o.doc.caret;
-        let rtl = o.lines[caret.p].rtl;
         match vk {
-            VK_LEFT | VK_RIGHT => { let to = self.step((vk == VK_RIGHT) != rtl); self.go(to, shift) }
-            VK_UP | VK_DOWN => {
-                let (x, y, h) = self.caret_xy();
+            VK_LEFT | VK_RIGHT => { let rtl = o.doc.paras[caret.p].forced.or(direction(&o.doc.paras[caret.p].text)).unwrap_or(self.ar); let to = o.step((vk == VK_RIGHT) != rtl); self.go(to, shift) }
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                let (x, y, h) = o.caret();
                 let x = o.goal_x.unwrap_or(x);
-                let to = self.at(x, if vk == VK_UP { y - 12. } else { y + h + 12. });
+                let to = o.hit(x, match vk { VK_UP => y - 12., VK_DOWN => y + h + 12., VK_PRIOR => y - page, _ => y + page });
                 self.go(to, shift);
-                self.open.as_mut().unwrap().goal_x = Some(x);
+                self.tabs[n].goal_x = Some(x);
             }
-            VK_HOME => self.go(Pos { p: caret.p, i: 0 }, shift),
-            VK_END => { let i = o.doc.len(caret.p); self.go(Pos { p: caret.p, i }, shift) }
+            VK_HOME => self.go(if ctrl { Pos::default() } else { Pos { i: 0, ..caret } }, shift),
+            VK_END => { let p = if ctrl { o.doc.paras.len() - 1 } else { caret.p }; let i = o.doc.len(p); self.go(Pos { p, i }, shift) }
             VK_BACK | VK_DELETE => {
-                if o.doc.caret == o.doc.anchor { let to = self.step(vk == VK_DELETE); self.open.as_mut().unwrap().doc.anchor = to; }
+                if o.doc.caret == o.doc.anchor {
+                    let to = o.step(vk == VK_DELETE);
+                    // a cell keeps its place in the table
+                    if o.doc.paras[to.p].cell != o.doc.paras[caret.p].cell { return }
+                    o.doc.anchor = to;
+                }
                 self.type_text("")
             }
-            VK_A if ctrl => {
-                let o = self.open.as_mut().unwrap();
-                o.doc.anchor = Pos::default();
-                let p = o.doc.paras.len() - 1;
-                o.doc.caret = Pos { p, i: o.doc.len(p) };
-                self.redraw()
-            }
-            VK_C | VK_X if ctrl => { set_clipboard(self.hwnd, &o.doc.selected_text()); if vk == VK_X { self.type_text("") } }
-            VK_V if ctrl => if let Some(s) = clipboard(self.hwnd) { self.type_text(&s) },
+            VK_A if ctrl => { o.doc.anchor = Pos::default(); let p = o.doc.paras.len() - 1; o.doc.caret = Pos { p, i: o.doc.len(p) }; self.redraw() }
+            VK_C | VK_X if ctrl => { set_clipboard(self.g.hwnd, &o.doc.selected_text()); if vk == VK_X { self.type_text("") } }
+            VK_V if ctrl => if let Some(s) = clipboard(self.g.hwnd) { self.type_text(&s) },
             _ => {}
         }
     }
-    fn click(&mut self, x: f32, y: f32) {
-        let (w, _) = self.size();
-        if self.open.is_some() {
-            if y < TOP { self.open = None; self.scroll = 0.; unsafe { let _ = KillTimer(Some(self.hwnd), 1); } return self.redraw(); }
-            let to = self.at(x, y);
-            let (px, pw) = self.page();
-            let o = self.open.as_mut().unwrap();
-            let rtl = o.lines[to.p].rtl;
-            if let Kind::Check(on) = o.doc.paras[to.p].kind {
-                if (rtl && x > px + pw - 24.) || (!rtl && x < px + 24.) { o.doc.paras[to.p].kind = Kind::Check(!on); return self.redraw() }
-            }
-            self.dragging = true;
-            unsafe { SetCapture(self.hwnd); }
-            return self.go(to, false);
-        }
-        let side = if self.ar { x > w - SIDE } else { x < SIDE };
-        if side {
-            let n = ((y - 20.) / 40.) as usize;
-            if n <= self.folders.len() { self.folder = n.checked_sub(1).map(|i| self.folders[i].0.clone()); self.scroll = 0.; self.redraw(); }
-            return;
-        }
-        let (cols, x0) = (self.columns(), if self.ar { 28. } else { SIDE + 28. });
-        let (col, row) = (((x - x0) / (CARD.0 + GAP)) as usize, ((y - 84. + self.scroll) / (CARD.1 + GAP)).max(0.) as usize);
-        if col < cols && x >= x0 {
-            let n = row * cols + if self.ar { cols - 1 - col } else { col };
-            if let Some(&i) = self.shown().get(n) { self.open(i); }
-        }
-    }
 }
-
-fn indent(k: Kind) -> f32 { match k { Kind::Check(_) | Kind::Bullet => 28., Kind::Quote => 16., _ => 0. } }
-fn is_note(p: &std::path::Path) -> bool { p.extension().is_some_and(|e| e == "tnote") }
 
 fn clipboard(h: HWND) -> Option<String> {
     unsafe {
@@ -421,21 +461,46 @@ fn set_clipboard(h: HWND, s: &str) {
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f)) }
 
 extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let xy = |a: &App| { let d = unsafe { GetDpiForWindow(a.hwnd) } as f32 / 96.; ((lp.0 & 0xffff) as i16 as f32 / d, (lp.0 >> 16 & 0xffff) as i16 as f32 / d) };
+    let word = |n: isize| ((n & 0xffff) as i16 as f32, (n >> 16 & 0xffff) as i16 as f32);
     unsafe {
+        let dpi = GetDpiForWindow(h).max(96) as f32 / 96.;
+        let xy = { let (x, y) = word(lp.0); (x / dpi, y / dpi) };
         match m {
+            // the page draws its own title bar: only the invisible resize borders stay
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = p.rgrc[0].top;
+                DefWindowProcW(h, m, wp, lp);
+                let d = GetDpiForWindow(h);
+                p.rgrc[0].top = top + if IsZoomed(h).as_bool() { GetSystemMetricsForDpi(SM_CYSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d) } else { 0 };
+            }
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(h, m, wp, lp);
+                if hit.0 != HTCLIENT as isize { return hit }
+                let mut p = POINT { x: word(lp.0).0 as i32, y: word(lp.0).1 as i32 };
+                let _ = ScreenToClient(h, &mut p);
+                let q = (p.x as f32 / dpi, p.y as f32 / dpi);
+                if q.1 < 4. && !IsZoomed(h).as_bool() { return LRESULT(HTTOP as isize) }
+                if q.1 < BAR && with(|a| a.under(q).is_none()).unwrap_or(false) { return LRESULT(HTCAPTION as isize) }
+                return hit;
+            }
             WM_PAINT => { let mut ps = PAINTSTRUCT::default(); BeginPaint(h, &mut ps); with(|a| a.paint()); let _ = EndPaint(h, &ps); }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_SIZE => { with(|a| { if let Some(t) = &a.target { let _ = t.Resize(&D2D_SIZE_U { width: lp.0 as u32 & 0xffff, height: lp.0 as u32 >> 16 }); } a.redraw() }); }
+            WM_SIZE => { with(|a| { a.g.resize(lp.0 as u32 & 0xffff, lp.0 as u32 >> 16); a.redraw() }); }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
-                with(|a| a.target = None);
+                with(|a| a.lost());
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
             }
-            WM_MOUSEWHEEL => { with(|a| { let v = a.size().1; a.scroll = (a.scroll - (wp.0 >> 16) as i16 as f32 * 0.8).clamp(0., (a.content_h - v).max(0.)); a.redraw() }); }
-            WM_LBUTTONDOWN => { with(|a| { let (x, y) = xy(a); a.click(x, y) }); }
-            WM_MOUSEMOVE => { with(|a| if a.dragging && a.open.is_some() { let (x, y) = xy(a); let to = a.at(x, y); a.go(to, true) }); }
-            WM_LBUTTONUP => { with(|a| a.dragging = false); let _ = ReleaseCapture(); }
+            WM_GETMINMAXINFO => { let i = &mut *(lp.0 as *mut MINMAXINFO); i.ptMinTrackSize = POINT { x: (520. * dpi) as i32, y: (360. * dpi) as i32 }; }
+            WM_MOUSEWHEEL => { with(|a| { let y = a.scroll_now() - (wp.0 >> 16) as i16 as f32 * 100. / 120.; a.scroll_to(y) }); }
+            WM_LBUTTONDOWN => { with(|a| a.down(xy)); }
+            WM_MOUSEMOVE => {
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 });
+                with(|a| a.moved(xy));
+            }
+            WM_MOUSELEAVE => { with(|a| a.moved((-1., -1.))); }
+            WM_LBUTTONUP => { with(|a| a.up()); }
             WM_KEYDOWN => { with(|a| a.key(VIRTUAL_KEY(wp.0 as u16))); }
             WM_CHAR => {
                 let c = wp.0 as u16;
@@ -448,6 +513,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
             }
             WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; a.redraw() }); }
+            WM_SETFOCUS => { with(|a| if a.active.is_some() { a.activate(a.active) }); }
             WM_KILLFOCUS => { with(|a| { let _ = KillTimer(Some(h), 1); a.caret_on = false; a.redraw() }); }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, m, wp, lp),
@@ -459,21 +525,33 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 pub fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dir = |v: &str| PathBuf::from(std::env::var_os(v).unwrap_or_default());
+        let store = Store::open(&dir("APPDATA").join("TakeNote"), &dir("USERPROFILE").join("Documents")).map_err(|e| windows::core::Error::new(E_FAIL, format!("{e:?}")))?;
         let inst = GetModuleHandleW(None)?;
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("TakeNoteNative"), ..Default::default() };
         RegisterClassW(&wc);
-        let h = CreateWindowExW(WINDOW_EX_STYLE(0), wc.lpszClassName, w!("TakeNote"), WS_OVERLAPPEDWINDOW, 0, 0, 1000, 700, None, None, Some(inst.into()), None)?;
-        let mut a = App::new(h)?;
-        // --open "<title>"
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(t) = args.iter().position(|x| x == "--open").and_then(|i| args.get(i + 1)) {
-            if let Some(i) = a.notes.iter().position(|n| n.title == *t) { a.open(i); }
-        }
+        let b = store.settings()["windowBounds"].clone();
+        let n = |k: &str, d: i32| b[k].as_f64().map_or(d, |v| v as i32);
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), wc.lpszClassName, w!("TakeNote"), WS_OVERLAPPEDWINDOW, n("x", CW_USEDEFAULT), n("y", CW_USEDEFAULT), n("width", 1180), n("height", 780), None, None, Some(inst.into()), None)?;
+        let a = App::new(Gfx::new(h)?, store);
+        let on = windows::core::BOOL(a.dark as i32);
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
+        // a frame of one pixel keeps the shadow and the round corners of Windows 11
+        let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         APP.with(|x| *x.borrow_mut() = Some(a));
+        // --open <note id> [scroll], --view list, --scroll <y>
+        let args: Vec<String> = std::env::args().collect();
+        let arg = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
+        with(|a| {
+            if let Some(id) = arg("--open") { for id in id.split(',') { a.open_note(id); } }
+            if arg("--view").is_some() { a.settings["libraryView"] = "list".into(); }
+        });
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         let _ = ShowWindow(h, SW_SHOWNORMAL);
+        if let Some(y) = arg("--scroll").and_then(|y| y.parse().ok()) { with(|a| { a.paint(); a.scroll_to(y); }); }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
-        let _ = HSTRING::new();
     }
     Ok(())
 }

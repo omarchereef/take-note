@@ -29,20 +29,23 @@ let exited = false; app.on('exit', () => { exited = true; });
 
 let ws, seq = 0; const calls = new Map();
 const connect = async () => {
-  for (let i = 0; i < 60; i++) {
+  let seen = '';
+  for (let i = 0; i < 180; i++) {
     try {
-      const page = (await (await fetch('http://127.0.0.1:9333/json')).json()).find((p) => p.type === 'page' && p.url.includes('tauri.localhost'));
+      const pages = await (await fetch('http://127.0.0.1:9333/json')).json();
+      seen = JSON.stringify(pages.map((p) => [p.type, p.url]));
+      const page = pages.find((p) => p.type === 'page' && p.url.includes('tauri.localhost'));
       if (page) {
         ws = new WebSocket(page.webSocketDebuggerUrl);
         ws.onmessage = (m) => { const d = JSON.parse(m.data); calls.get(d.id)?.(d); calls.delete(d.id); };
         await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
         return;
       }
-    } catch { /* not up yet */ }
+    } catch (e) { seen = String(e.cause?.code || e); }
     if (exited) throw new Error('TakeNote closed at start');
     await sleep(500);
   }
-  throw new Error('TakeNote did not open its page');
+  throw new Error('TakeNote did not open its page: ' + seen);
 };
 const send = (method, params = {}) => new Promise((ok, no) => {
   const id = ++seq; calls.set(id, (d) => (d.error ? no(new Error(d.error.message)) : ok(d.result)));
@@ -113,6 +116,5 @@ await check('the close button saves and quits', async () => {
   const s = JSON.parse(fs.readFileSync(path.join(appdata, 'session.json'), 'utf8'));
   return exited && s.tabs.length >= 3;
 });
-if (!exited) app.kill();
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);

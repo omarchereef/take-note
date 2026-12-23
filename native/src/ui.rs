@@ -22,7 +22,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT}},
         System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::{OleInitialize, CF_UNICODETEXT}, Threading::{GetCurrentProcess, GetProcessTimes}},
-        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::{KeyboardAndMouse::*, Pointer::*}, Shell::ShellExecuteW, WindowsAndMessaging::*},
+        UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::{KeyboardAndMouse::*, Pointer::*}, Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW}, WindowsAndMessaging::*},
     },
 };
 
@@ -1032,8 +1032,10 @@ pub fn run() -> Result<()> {
         let here = std::env::current_dir().unwrap_or_default();
         let files: Vec<String> = if args.iter().any(|a| a.starts_with("--")) { vec![] } else { args.iter().map(|a| here.join(a)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).collect() };
         if args.iter().all(|a| !a.starts_with("--")) && pages::hand_over(&files) { return Ok(()) }
+        // the taskbar keeps the window under the icon that was pinned
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("com.omarchereef.takenote"));
         let inst = GetModuleHandleW(None)?;
-        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: w!("TakeNoteNative"), ..Default::default() };
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, hIcon: LoadIconW(Some(inst.into()), PCWSTR(1 as _)).unwrap_or_default(), lpszClassName: w!("TakeNoteNative"), ..Default::default() };
         RegisterClassW(&wc);
         let b = store.settings()["windowBounds"].clone();
         let n = |k: &str, d: i32| b[k].as_f64().map_or(d, |v| v as i32);

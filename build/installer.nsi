@@ -1,5 +1,6 @@
 ; TakeNote installer. Per-user, no administrator rights.
-;   makensis -DVERSION=2.0.0 -DBIN=<folder with TakeNote.exe> -DOUT=<setup.exe> build/installer.nsi
+;   makensis -DVERSION=2.0.0 -DBIN=<folder with TakeNote.exe> -DOUT=<setup.exe> [-DNATIVE] build/installer.nsi
+; NATIVE: the build in native/, which needs no WebView2.
 ;
 ; It uses the same install folder, registry keys and command line as the 1.x installer, so it updates
 ; an existing TakeNote in place: `/S` silent, `--updated` started by the app, `--force-run` start TakeNote at the end.
@@ -52,9 +53,11 @@ VIAddVersionKey ProductVersion "${VERSION}"
 !insertmacro MUI_LANGUAGE "Arabic"
 !insertmacro MUI_LANGUAGE "French"
 
+!ifndef NATIVE
 LangString NeedWebView ${LANG_ENGLISH} "TakeNote needs Microsoft WebView2, and it could not be installed automatically. Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start TakeNote again."
 LangString NeedWebView ${LANG_ARABIC} "يحتاج TakeNote إلى Microsoft WebView2 ولم يمكن تثبيته تلقائيًا. ثبّته من https://go.microsoft.com/fwlink/p/?LinkId=2124703 ثم شغّل TakeNote من جديد."
 LangString NeedWebView ${LANG_FRENCH} "TakeNote a besoin de Microsoft WebView2, qui n'a pas pu être installé automatiquement. Installez-le depuis https://go.microsoft.com/fwlink/p/?LinkId=2124703 puis relancez TakeNote."
+!endif
 LangString StillOpen ${LANG_ENGLISH} "TakeNote is still open. Close it, then click Retry."
 LangString StillOpen ${LANG_ARABIC} "ما زال TakeNote مفتوحًا. أغلقه ثم اضغط إعادة المحاولة."
 LangString StillOpen ${LANG_FRENCH} "TakeNote est encore ouvert. Fermez-le, puis cliquez sur Réessayer."
@@ -149,6 +152,7 @@ Function StartApp
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${EXE}"'
 FunctionEnd
 
+!ifndef NATIVE
 Function InstallWebView2
   ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\${WEBVIEW2_CLIENT}" "pv"
   ${If} $0 == ""
@@ -170,6 +174,7 @@ Function InstallWebView2
     MessageBox MB_ICONEXCLAMATION "$(NeedWebView)" /SD IDOK
   ${EndIf}
 FunctionEnd
+!endif
 
 Section
   SetShellVarContext current
@@ -199,8 +204,10 @@ Section
 
   SetOutPath "$INSTDIR"
   File "${BIN}\${EXE}"
+!ifndef NATIVE
   ; only needed by builds made with the GNU toolchain
   File /nonfatal "${BIN}\WebView2Loader.dll"
+!endif
   WriteUninstaller "$INSTDIR\${UNINST_EXE}"
 
   ; .tnote belongs to TakeNote; .txt is only offered in "Open with"
@@ -237,7 +244,9 @@ Section
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
   !insertmacro ShortcutAppId "$SMPROGRAMS\${APP}.lnk"
 
+!ifndef NATIVE
   Call InstallWebView2
+!endif
 
   ${GetParameters} $R0
   ClearErrors

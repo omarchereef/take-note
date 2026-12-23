@@ -458,7 +458,7 @@ impl App {
                 }
                 Kind::Bullet => { let d = em * 0.36; g.circle(if l.rtl { area.x + area.w + em * 0.9 } else { area.x - em * 0.72 }, area.y + em * o.line / 2. + em * 0.06, d / 2., c.text) }
                 Kind::Number => {
-                    let n = if l.rtl { format!("\u{200f}{}.\u{200f}", l.number) } else { format!("{}.", l.number) };
+                    let n = if l.rtl { format!("\u{200f}{}.\u{200f}", l.number) } else { format!("\u{200e}{}.\u{200e}", l.number) };
                     let b = r(if l.rtl { area.x + area.w + 0.28 * em } else { area.x - 3.28 * em }, area.y, 3. * em, em * o.line);
                     g.text(&n, Face::Note, em, o.weight, c.text, b, if l.rtl { Align::Left } else { Align::Right });
                 }

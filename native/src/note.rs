@@ -15,7 +15,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, /// text box, from the top of the page
     pub x: f32, pub y: f32, w: f32, h: f32, /// box of the whole block (background, cell)
     pub area: R, number: usize, /// whether `h` is measured or guessed already
-    known: bool }
+    known: bool, /// misspelled words, the question that asks for them (0: not asked yet), and how long the text was then
+    pub wrong: crate::spell::Wrong, pub asked: u32, letters: u32 }
 
 pub struct Open {
     pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
@@ -285,6 +286,21 @@ impl Open {
         if let Some(t) = &l.layout { unsafe { let _ = t.HitTestTextPosition(i as u32, false, &mut x, &mut y, &mut m); } }
         (l.x + x, l.y + y, m.height.max(self.size * self.line))
     }
+    /// Asks for the misspelled words of the paragraphs in the window that were not checked yet.
+    pub fn spell(&mut self, by: &crate::spell::Speller, h: f32) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        for (l, p) in self.lines.iter_mut().zip(&self.doc.paras) {
+            if l.asked != 0 || l.layout.is_none() || l.area.y > self.scroll + h || l.area.y + l.area.h < self.scroll { continue }
+            l.asked = 1 + LAST.fetch_add(1, Ordering::Relaxed);
+            l.letters = p.text.len() as u32;
+            if p.kind != Kind::Pre && !p.text.is_empty() { by.line(l.asked, p.text.clone()); }
+        }
+    }
+    /// Checks everything again.
+    pub fn respell(&mut self) { for l in &mut self.lines { l.asked = 0; l.wrong = Default::default(); } }
+    /// The misspelled word at `at`.
+    pub fn wrong_at(&self, at: Pos) -> Option<(usize, usize)> { self.lines[at.p].wrong.iter().map(|k| (k.0 as usize, k.1 as usize)).find(|k| k.0 <= at.i && at.i <= k.1 && k.1 <= self.doc.paras[at.p].text.len()) }
     /// Runs a change of the text and forgets the layouts of what changed.
     pub fn edit(&mut self, f: impl FnOnce(&mut Doc)) {
         self.doc.history.change = (0, 0, 0);
@@ -292,7 +308,14 @@ impl Open {
         let (at, was, new) = self.doc.history.change;
         self.goal_x = None;
         if was + new == 0 { return }
+        // words marked as wrong stay marked while one types elsewhere in the paragraph
+        let kept = if (was, new) == (1, 1) && !self.lines[at].wrong.is_empty() {
+            let (len, to) = (self.doc.paras[at].text.len() as i64, self.doc.caret.i as i64);
+            let by = len - self.lines[at].letters as i64;
+            self.lines[at].wrong.iter().filter_map(|&(a, b)| if (b as i64) < to - by.max(0) { Some((a, b)) } else if a as i64 + by > to { Some(((a as i64 + by) as u32, (b as i64 + by) as u32)) } else { None }).collect()
+        } else { Default::default() };
         self.lines.splice(at..at + was, (0..new).map(|_| Line::default()));
+        if new == 1 { self.lines[at].letters = self.doc.paras[at].text.len() as u32; self.lines[at].wrong = kept; }
         if let Some(f) = &mut self.file { f.dirty = self.doc.text_hash() != f.saved; f.size = letters(&self.doc); return }
         self.count = self.doc.count();
         self.touched = true;
@@ -584,6 +607,14 @@ impl App {
                 boxes(from, to - from, &|b| g.fill(r(b.x, b.y, b.w.max(4.), b.h), c.sel));
             }
             g.text_at(layout, tx, ty, ink);
+            // the word one is typing is not wrong yet
+            for &(from, to) in l.wrong.iter().filter(|k| k.1 as usize <= p.text.len() && !(a == z && self.focus == Focus::Body && a.p == i && a.i == k.1 as usize)) {
+                let h = g.content(Face::Note, em * Open::scale(p.kind));
+                boxes(from as usize, (to - from) as usize, &|b| {
+                    let (y, mut x, mut up) = ((b.y + (b.h + h) / 2. - 2.).round(), b.x, false);
+                    while x < b.x + b.w - 0.5 { let e = (x + 2.).min(b.x + b.w); g.line((x, y + up as u8 as f32 * 2.), (e, y + !up as u8 as f32 * 2.), 1., rgba(0xe81123, 1.)); x = e; up = !up; }
+                });
+            }
         }
         if self.caret_on && self.focus == Focus::Body {
             let (x, y, h) = o.caret();

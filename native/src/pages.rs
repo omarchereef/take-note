@@ -8,6 +8,8 @@ use crate::{
     look::{t, with, DARK, LIGHT},
     note::{File, Open},
     over::Item,
+    spell::Speller,
+    update::{self, News},
     ui::{Act, App, Filter, Focus},
 };
 use serde_json::{json, Value};
@@ -67,6 +69,7 @@ impl App {
                 self.g.unbake("");
                 for o in &mut self.tabs { o.drop_layouts(); }
             }
+            "spellcheck" => for o in &mut self.tabs { o.respell(); },
             "uiLanguage" => { self.ar = is_arabic(&self.settings); self.g.unbake(""); for o in &mut self.tabs { o.drop_layouts(); } }
             "fontFamily" | "fontSize" | "fontWeight" | "wordWrap" => {
                 for o in &mut self.tabs { o.measure(&self.settings); }
@@ -384,6 +387,39 @@ impl App {
         if open.is_some() { self.activate(open); }
     }
     /// Remembers where the window stands, in the way the older versions do.
+    /// What the check for updates or the download has to say.
+    pub fn news(&mut self) {
+        let ar = self.ar;
+        for n in update::news() {
+            match n {
+                News::Found(r) => { self.toast_for(t("updateAvailable", ar).replace("{0}", &r.version), Some((t("updateNow", ar).into(), Act::UpdateNow)), 30_000); self.release = Some(r); }
+                News::Latest => if self.asked_update { self.toast(t("upToDate", ar), None) },
+                News::NoAnswer => if self.asked_update { self.toast(t("updateFailed", ar), None) },
+                News::Percent(p) => self.toast_for(t("downloadingUpdate", ar).replace("{0}", &p.to_string()), None, 600_000),
+                News::Failed(e) => self.toast(t("updateError", ar).replace("{0}", &e), None),
+                // the installer starts once the window has closed and everything is saved
+                News::Ready(f) => { self.toast_for(t("installingUpdate", ar), None, 60_000); self.installer = Some(f); unsafe { let _ = PostMessageW(Some(self.g.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
+            }
+        }
+        self.asked_update = false;
+        self.redraw();
+    }
+    /// Checks the spelling of what the window shows, unless that is turned off.
+    pub fn spell(&mut self) {
+        let Some(i) = self.active.filter(|_| !self.in_settings && !self.is_file()) else { return };
+        if self.settings["spellcheck"] == false { return }
+        let h = self.view().h;
+        let window = self.g.hwnd;
+        let sp = self.speller.get_or_insert_with(|| Speller::start(window));
+        self.tabs[i].spell(sp, h);
+    }
+    pub fn spelled(&mut self) {
+        let mut any = false;
+        for (id, wrong) in crate::spell::found() {
+            for o in &mut self.tabs { if let Some(l) = o.lines.iter_mut().find(|l| l.asked == id) { any |= l.wrong != wrong; l.wrong = wrong; break } }
+        }
+        if any { self.redraw() }
+    }
     pub fn save_bounds(&mut self) {
         let h = self.g.hwnd;
         let mut b = self.settings["windowBounds"].clone();

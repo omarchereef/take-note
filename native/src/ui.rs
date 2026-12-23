@@ -50,7 +50,7 @@ pub enum Act {
     New, NewIn(String), Pin(Vec<String>, bool), Paint(String, &'static str), Move(Vec<String>, String), AskMove(Vec<String>), MoveNew(Vec<String>), Duplicate(String), Restore(Vec<String>), Trash(Vec<String>), AskForever(Vec<String>), Forever(Vec<String>), AskEmpty, Empty,
     BulkDelete, DropBoth(Vec<String>, Vec<String>), AskDropFolders(Vec<String>), DropFolders(Vec<String>), AskFolder(String), MakeFolder(String), AskFolderName(String), RenameFolder(String), AskGroup, MakeGroup, AskGroupFor(Vec<String>), GroupNew(Vec<String>), SetGroup(Vec<String>, String),
     AskGroupName(String), RenameGroup(String), AskDropGroup(String), DropGroup(String), SetIcon(Target, &'static str), SetCover(Target, String), OwnCover(Target), CoverMove, CoverDrag, CoverSave, CoverCancel, Sort(&'static str), Flip(&'static str), Select(String), Unselect, Reveal(String), RevealFolder(String),
-    Settings, Choose(&'static str), Set(&'static str, Value), PickDir, UseDir(String, bool), Update, NewText, NewTab, OpenFile, SaveFile(usize, bool, bool), Forget(usize), RevealFile(String),
+    Settings, Choose(&'static str), Set(&'static str, Value), PickDir, UseDir(String, bool), Update, UpdateNow, Correct(usize, usize, usize, String), Learn(String), NewText, NewTab, OpenFile, SaveFile(usize, bool, bool), Forget(usize), RevealFile(String),
     Sketch, EditSketch(usize), SkTool(Tool), SkColor(String), SkOwn, SkSize, SkDraw, SkUndo(bool), SkClear, SkBack(u8), SkPapers, SkCancel, SkInsert,
     Save, SaveTnote(String, String), SaveTxt,
     // the text
@@ -73,6 +73,7 @@ pub struct App {
     // fields and what is chosen
     pub focus: Focus, pub search: Field, pub spots: RefCell<Vec<Spot>>, pub sel: Vec<String>, pub last_sel: Option<String>, pub bulk_id: u32, pub ink: &'static str, pub marker: &'static str, pub moving_cover: Option<String>,
     // the settings page, the tab under it, where the library stood; what the session file holds; the turn of the folder watcher
+    pub speller: Option<crate::spell::Speller>, pub release: Option<crate::update::Release>, pub installer: Option<PathBuf>, pub asked_update: bool,
     pub board: Option<crate::board::Board>, pub in_settings: bool, pub back: Option<usize>, pub lib_scroll: f32, pub session: Value, pub watcher: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub caret_on: bool, high: u16, painted: bool,
     pub motion: Motion, glide: Option<Glide>,
@@ -90,7 +91,7 @@ impl App {
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), drag: Drag::None, pressed: None, clicks: (0, 0, (0., 0.)), combo: None, carried: None,
             popup: None, dialog: None, toast: None, tip: None, finding: None, last_find: Field::default(), slash: None, covers: RefCell::default(), from: From::Point(0., 0.), ids: 0, answer: String::new(), job: None,
-            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
+            focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, speller: None, release: None, installer: None, asked_update: false, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
             motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
@@ -984,7 +985,10 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_TIMER if wp.0 == SAVE => { with(|a| { a.save_all(); a.save_session(); }); }
             WM_TIMER if wp.0 == TOAST => { with(|a| { let _ = KillTimer(Some(h), TOAST); a.toast = None; a.redraw() }); }
             WM_TIMER if wp.0 == TIP => { with(|a| a.show_tip()); }
-            WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; if a.board.is_some() { return } if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
+            WM_TIMER if wp.0 == UPDATES => { SetTimer(Some(h), UPDATES, 6 * 3_600_000, None); with(|a| if a.settings["checkUpdates"] != false { crate::update::check(h) }); }
+            crate::update::NEWS => { with(|a| a.news()); }
+            crate::spell::SPELLED => { with(|a| a.spelled()); }
+            WM_TIMER => { with(|a| { a.spell(); a.caret_on = !a.caret_on; if a.board.is_some() { return } if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
             JOB => if let Some(job) = with(|a| a.job.take()).flatten() { let got = ask(h, &job); with(|a| a.job_done(job, got)); },
             // other programs may have changed the notes meanwhile
             WM_SETFOCUS => { with(|a| { a.blink(); if a.active.is_none() && a.painted { a.refresh(); } a.redraw() }); }
@@ -1004,12 +1008,17 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }).unwrap_or(true) { let _ = DestroyWindow(h); },
             // Windows is shutting down
             WM_QUERYENDSESSION => { with(|a| { a.save_all(); a.save_session(); }); return LRESULT(1) }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                if let Some(f) = with(|a| a.installer.take()).flatten() { let _ = std::process::Command::new(f).args(["/S", "--updated", "--force-run"]).spawn(); }
+                PostQuitMessage(0)
+            }
             _ => return DefWindowProcW(h, m, wp, lp),
         }
     }
     LRESULT(0)
 }
+
+const UPDATES: usize = 9;
 
 pub fn run() -> Result<()> {
     unsafe {
@@ -1033,7 +1042,7 @@ pub fn run() -> Result<()> {
         if b.is_object() {
             let d = GetDpiForWindow(h);
             let k = d as f32 / 96.;
-            let e = GetSystemMetricsForDpi(SM_CXSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d);
+            let e = GetSystemMetricsForDpi(SM_CXSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d) - 1;
             let _ = SetWindowPos(h, None, n("x", 0) - e, n("y", 0), (n("width", 1180) as f32 * k) as i32 + 2 * e, (n("height", 780) as f32 * k) as i32 + e, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let a = App::new(Gfx::new(h)?, store);
@@ -1065,6 +1074,7 @@ pub fn run() -> Result<()> {
             });
             return Ok(());
         }
+        SetTimer(Some(h), UPDATES, 8000, None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
     }

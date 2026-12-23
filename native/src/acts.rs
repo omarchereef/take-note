@@ -10,6 +10,7 @@ use crate::{
     pages,
     over::{Dialog, Finding, From, Item, Pop, Popup, Target, Toast, NOTE_COLORS},
     ui::{Act, App, Filter, Focus},
+    update,
 };
 use serde_json::{json, Value};
 use windows::{
@@ -104,10 +105,11 @@ impl App {
     pub fn next_id(&mut self) -> u32 { self.ids += 1; self.ids }
     fn pop(&mut self, what: Pop) { let id = self.next_id(); self.popup = Some(Popup { what, from: self.from, scroll: 0., most: Default::default(), pick: None, id }); }
     pub fn menu(&mut self, items: Vec<Item>) { self.pop(Pop::Menu(items)); }
-    pub fn toast(&mut self, text: impl Into<String>, act: Option<(String, Act)>) {
+    pub fn toast(&mut self, text: impl Into<String>, act: Option<(String, Act)>) { self.toast_for(text, act, 4000) }
+    pub fn toast_for(&mut self, text: impl Into<String>, act: Option<(String, Act)>, ms: u32) {
         let id = self.next_id();
         self.toast = Some(Toast { text: text.into(), act, id });
-        unsafe { SetTimer(Some(self.g.hwnd), TOAST, 4000, None); }
+        unsafe { SetTimer(Some(self.g.hwnd), TOAST, ms, None); }
     }
     pub fn question(&mut self, title: String, text: String, buttons: Vec<(String, Option<Act>, bool, bool)>) { self.dialog = Some(Dialog { title, text, hint: String::new(), field: None, buttons, support: false }); }
     /// Asks before something is gone for good.
@@ -434,6 +436,10 @@ impl App {
             Act::NewTab => if s(&self.settings, "newTabType") == "text" { self.new_text() } else { self.run(Act::NewIn(String::new())) },
             Act::OpenFile => self.job(Job::Open),
             Act::SaveFile(i, other, close) => self.save_file(i, other, close),
+            Act::Correct(p, a, b, k) => self.edit(|d| { d.anchor = crate::doc::Pos { p, i: a }; d.caret = crate::doc::Pos { p, i: b }; d.type_in(&k); }),
+            Act::Learn(k) => { if let Some(s) = &self.speller { s.learn(&k); } self.tabs.iter_mut().for_each(|o| o.respell()); }
+            Act::Update => { self.asked_update = true; update::check(self.g.hwnd); }
+            Act::UpdateNow => if let Some(r) = self.release.clone() { self.toast_for(t("downloadingUpdate", ar).replace("{0}", "0"), None, 600_000); update::download(self.g.hwnd, r); },
             Act::Forget(i) => if i < self.tabs.len() { self.drop_tab(i); },
             Act::RevealFile(p) => reveal(&p),
             Act::FileMenu => {
@@ -459,6 +465,17 @@ impl App {
                 ];
                 if file { m.remove(6); }
                 m.extend(self.table_items());
+                // a click on a misspelled word offers better ones
+                if let (Some(i), From::Point(..), Some(sp)) = (self.active.filter(|_| !file), self.from, &self.speller) {
+                    let (o, (a, b)) = (&self.tabs[i], self.tabs[i].doc.selection());
+                    if let Some((x, y)) = o.wrong_at(a).filter(|_| a == b) {
+                        let word = String::from_utf16_lossy(&o.doc.paras[a.p].text[x..y]);
+                        let mut first: Vec<Item> = sp.better(&word).into_iter().map(|k| Item::new(k.clone(), "", "", Act::Correct(a.p, x, y, k))).collect();
+                        first.push(Item::new(if ar { "إضافة إلى القاموس" } else { "Add to dictionary" }, "add", "", Act::Learn(word)));
+                        first.push(Item::Line);
+                        m.splice(0..0, first);
+                    }
+                }
                 self.menu(m);
             }
             Act::ViewMenu => {

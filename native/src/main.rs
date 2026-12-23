@@ -33,7 +33,11 @@ mod over;
 #[cfg(windows)]
 mod pages;
 #[cfg(windows)]
+mod spell;
+#[cfg(windows)]
 mod ui;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update;
 
 fn main() {
     #[cfg(windows)]

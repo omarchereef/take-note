@@ -118,6 +118,14 @@ input, select, textarea { font: inherit; color: inherit; }
 .tb-btn { -webkit-app-region: no-drag; width: 36px; height: 32px; margin: 0 4px 2px; border: 0; background: transparent; border-radius: 6px; display: grid; place-items: center; flex: none; }
 .tb-btn:hover { background: var(--subtle-hover); }
 .drag-fill { flex: 1; height: 100%; }
+/* window buttons, same size as the Windows 11 ones and always on top of dialogs */
+#winbtns { -webkit-app-region: no-drag; position: fixed; top: 0; right: 0; z-index: 90; display: flex; height: 32px; }
+#winbtns button { width: 46px; height: 32px; border: 0; padding: 0; background: transparent; color: var(--text); display: grid; place-items: center; }
+#winbtns svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1; overflow: visible; }
+#winbtns button:hover { background: var(--subtle-hover); }
+#winbtns #win-close:hover { background: #c42b1c; color: #fff; }
+#win-max .two, #win-max.on .one { display: none; }
+#win-max.on .two { display: inline; }
 
 /* ---------- Command bar ---------- */
 #cmdbar {

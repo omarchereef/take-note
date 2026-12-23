@@ -64,7 +64,7 @@ function sanitizeHtml(html, keepNoteAssets = true) {
       if (tag === 'A' && /^https?:|^mailto:/i.test(ch.getAttribute('href') || '')) keep.href = ch.getAttribute('href');
       if (tag === 'IMG') {
         const src = ch.getAttribute('src') || '';
-        if ((keepNoteAssets && src.startsWith('tnasset://')) || src.startsWith('data:image/')) keep.src = src;
+        if ((keepNoteAssets && tn.isAssetUrl(src)) || src.startsWith('data:image/')) keep.src = src;
         else { ch.remove(); continue; }
         if (ch.classList.contains('sketch')) keep.class = 'sketch';
         if (ch.dataset.sketch) keep['data-sketch'] = '1';

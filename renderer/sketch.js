@@ -152,6 +152,7 @@ const Sketch = (() => {
             ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - hh) / 2, w, hh);
             dirty = true;
           };
+          img.crossOrigin = 'anonymous'; // else the drawing could not be saved again
           img.src = existingSrc;
         }
       });

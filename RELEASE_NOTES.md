@@ -1,14 +1,12 @@
-## TakeNote 1.3.0 — covers, paper patterns and a toolbar that fits 🎨
+## TakeNote 2.0.0 — rebuilt in Rust 🦀
 
-### New
-- **Illustrated covers.** 15 new hand-made cover illustrations: work, content creation, games, to-do list, ideas, study, music, film, design, code, travel, nature, night, food and money.
-- **New colour covers.** The old gradients are replaced by soft colour blends that match the Windows 11 look. Notes that used an old gradient get the new one automatically.
-- **Move an uploaded cover picture.** After uploading a picture (or with **Reposition** on the cover), drag it up or down, then **Save position**. The position is kept in the library cards too.
-- **Paper patterns.** The paper menu now has patterns besides the colour: lined, grid, dots, graph paper, waves, stars, hearts, leaves, doodles, confetti and diagonal lines. They work on light and dark paper.
+Same TakeNote, new engine. Your notes, folders, covers, settings and open tabs stay as they are.
 
-### Improved
-- **The toolbar never hides buttons.** When the window is narrow, the toolbar wraps onto a second row instead of cutting buttons off.
-- **The library adapts to small windows.** The search box, buttons, cards and side bar shrink and wrap; in a very narrow window the side bar becomes a row of icons.
+### Better
+- **Much smaller.** The installer is about 3 MB instead of 82 MB, because TakeNote now uses the WebView2 that comes with Windows instead of shipping a whole browser.
+- **Safer files.** Moving your notes to another folder never overwrites or removes a note that is already there, and emptying the recycle bin never touches a live copy of the same note.
+- **Checked updates.** A downloaded update is verified before it is installed.
 
 ### Fixed
-- **Readable "Empty recycle bin" button.** The confirm button had red text on a blue background; it now uses the normal button text colour.
+- A note whose text was cut in the middle of an emoji opens again.
+- Links open in your browser, and browser shortcuts such as print or reload no longer interrupt your writing.

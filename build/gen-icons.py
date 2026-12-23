@@ -30,7 +30,7 @@ tmp = '/tmp/tn-icons'; os.makedirs(tmp, exist_ok=True)
 def w(p, s): open(p, 'w').write(s)
 w(f'{root}/assets/icon.svg', APP); w(f'{tmp}/small.svg', APP_SMALL); w(f'{here}/tnote.svg', TN); w(f'{here}/txt.svg', TX)
 r = lambda src, n, out: subprocess.run(['rsvg-convert', '-w', str(n), '-h', str(n), src, '-o', out], check=True)
-r(f'{root}/assets/icon.svg', 512, f'{root}/assets/icon.png'); r(f'{root}/assets/icon.svg', 512, f'{here}/icon.png')
+r(f'{root}/assets/icon.svg', 512, f'{root}/renderer/icon.png'); r(f'{root}/assets/icon.svg', 512, f'{here}/icon.png')
 def ico(src_for, name):
     ps = []
     for n in [16, 20, 24, 32, 40, 48, 64, 128, 256]:

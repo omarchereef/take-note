@@ -61,7 +61,7 @@ const SettingsView = {
     box.append(card('arrow_download', t('checkUpdates'), '', toggle(s.checkUpdates !== false, (v) => this.app.setSettings({ checkUpdates: v }))));
 
     section(t('about'));
-    const about = h('div', { class: 'set-card' }, `<img class="about-logo" src="../assets/icon.png" alt=""><div class="s-text"><div class="s-title"><b>TakeNote</b> v${esc(this.app.info.version)}</div><div class="s-desc">${esc(t('aboutText'))}<br>${esc(t('madeBy'))}</div></div>`);
+    const about = h('div', { class: 'set-card' }, `<img class="about-logo" src="icon.png" alt=""><div class="s-text"><div class="s-title"><b>TakeNote</b> v${esc(this.app.info.version)}</div><div class="s-desc">${esc(t('aboutText'))}<br>${esc(t('madeBy'))}</div></div>`);
     const upd = h('button', { class: 'btn' }, esc(t('checkNow')));
     upd.onclick = () => this.app.checkUpdates(true);
     about.append(upd);

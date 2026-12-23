@@ -4,8 +4,8 @@
 Per-paragraph RTL / LTR · Notion-style blocks & tables · icons & covers · images · sketch pad · folders · grid & list views · autosave & session restore.</p>
 
 <p align="center">
-  <a href="https://github.com/OMC13/take-note/releases/latest"><img src="https://img.shields.io/github/v/release/OMC13/take-note?label=download&color=4F5BFF" alt="Latest release"></a>
-  <a href="https://github.com/OMC13/take-note/releases"><img src="https://img.shields.io/github/downloads/OMC13/take-note/total?color=6E5BFF" alt="Downloads"></a>
+  <a href="https://github.com/omarchereef/take-note/releases/latest"><img src="https://img.shields.io/github/v/release/omarchereef/take-note?label=download&color=4F5BFF" alt="Latest release"></a>
+  <a href="https://github.com/omarchereef/take-note/releases"><img src="https://img.shields.io/github/downloads/omarchereef/take-note/total?color=6E5BFF" alt="Downloads"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2E9BFF" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
   <a href="https://ba9chich.com/en/omarcherifx33"><img src="https://img.shields.io/badge/support-Ba9chich-e8557a" alt="Support on Ba9chich"></a>
@@ -17,18 +17,18 @@ Per-paragraph RTL / LTR · Notion-style blocks & tables · icons & covers · ima
   <tr><th>Version</th><th>Download</th><th>Requirements</th></tr>
   <tr>
     <td><b>⭐ Installer (recommended)</b><br><sub>No admin rights, file icons for <code>.tnote</code>, updates itself</sub></td>
-    <td align="center"><a href="https://github.com/OMC13/take-note/releases/latest/download/TakeNote-Setup-x64.exe"><img src="https://img.shields.io/badge/Download-Setup%20.exe-4F5BFF?style=for-the-badge&logo=windows&logoColor=white" alt="Download the installer"></a></td>
+    <td align="center"><a href="https://github.com/omarchereef/take-note/releases/latest/download/TakeNote-Setup-x64.exe"><img src="https://img.shields.io/badge/Download-Setup%20.exe-4F5BFF?style=for-the-badge&logo=windows&logoColor=white" alt="Download the installer"></a></td>
     <td>Windows 10 / 11 (64-bit)</td>
   </tr>
   <tr>
     <td><b>Portable</b><br><sub>Unzip and run <code>TakeNote.exe</code>, nothing installed</sub></td>
-    <td align="center"><a href="https://github.com/OMC13/take-note/releases/latest/download/TakeNote-Portable-x64.zip"><img src="https://img.shields.io/badge/Download-Portable%20.zip-555E6B?style=flat-square&logo=windows&logoColor=white" alt="Download the portable version"></a></td>
+    <td align="center"><a href="https://github.com/omarchereef/take-note/releases/latest/download/TakeNote-Portable-x64.zip"><img src="https://img.shields.io/badge/Download-Portable%20.zip-555E6B?style=flat-square&logo=windows&logoColor=white" alt="Download the portable version"></a></td>
     <td>Windows 10 / 11 (64-bit)</td>
   </tr>
   <tr>
     <td><b>Source code</b><br><sub>For developers only</sub></td>
-    <td align="center"><a href="https://github.com/OMC13/take-note/archive/refs/heads/main.zip"><img src="https://img.shields.io/badge/Download-Source%20.zip-555E6B?style=flat-square&logo=github&logoColor=white" alt="Download the source code"></a></td>
-    <td>Node.js 22</td>
+    <td align="center"><a href="https://github.com/omarchereef/take-note/archive/refs/heads/main.zip"><img src="https://img.shields.io/badge/Download-Source%20.zip-555E6B?style=flat-square&logo=github&logoColor=white" alt="Download the source code"></a></td>
+    <td>Rust</td>
   </tr>
 </table>
 
@@ -113,25 +113,30 @@ Light and dark themes, a custom title bar with tabs, Fluent icons, file icons fo
 ## 💜 Support TakeNote
 TakeNote is free and open source, and I build it in my spare time. If it helps you, you can support its development with a small tip on **[Ba9chich](https://ba9chich.com/en/omarcherifx33)**. Every bit helps me keep improving it and building more free tools.
 
-You can also ⭐ **star this repository**, report bugs, suggest ideas in [Issues](https://github.com/OMC13/take-note/issues), and share TakeNote with a friend.
+You can also ⭐ **star this repository**, report bugs, suggest ideas in [Issues](https://github.com/omarchereef/take-note/issues), and share TakeNote with a friend.
 
 ---
 
 ## 🛠️ Build from source
-Requirements: Node.js 22+.
+Requirements: [Rust](https://rustup.rs) and, for the installer, [NSIS](https://nsis.sourceforge.io).
 
 ```bash
-npm install
-npm start          # run the app
-npm run dist       # → dist/TakeNote-Setup-x.y.z-x64.exe + portable zip
+cd src-tauri
+cargo run                                        # run the app
+cargo test                                       # storage, text files and updater tests
+cargo build --release --features custom-protocol # → target/release/TakeNote.exe
+cd ../build
+makensis -DVERSION=2.0.0 -DBIN=../src-tauri/target/release -DOUT=../TakeNote-Setup.exe installer.nsi
 ```
 
-**Releasing:** raise `version` in `package.json`, write the changes in `RELEASE_NOTES.md` and push to `main`. The GitHub Action builds the installer and the portable zip, creates the tag and publishes the release. Every installed copy of TakeNote then gets an update notification.
+**Releasing:** raise `version` in `src-tauri/Cargo.toml`, run `cargo check` so `Cargo.lock` follows, write the changes in `RELEASE_NOTES.md` and push to `main`. The GitHub Action builds and tests TakeNote on Windows, creates the tag and publishes the installer and the portable zip. Every installed copy of TakeNote then gets an update notification.
 
 ```
-main/      Electron main process: window, storage (.tnote files), updater
-renderer/  UI: tabs, note editor (per-paragraph bidi), text editor, library, sketch pad, settings
-build/     icons (.ico for the app, .tnote and .txt files; regenerate with gen-icons.py) and the packaging hook
+src-tauri/  the app, in Rust (Tauri 2): window, storage (.tnote files), text files, updater
+renderer/   the interface: tabs, note editor (per-paragraph bidi), text editor, library, sketch pad, settings
+            bridge.js connects it to the Rust side
+build/      installer script and icons (.ico for the app, .tnote and .txt files; regenerate with gen-icons.py)
+tests/      checks that drive the real app and installer on Windows
 ```
 
 ## Credits

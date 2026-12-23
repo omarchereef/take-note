@@ -637,7 +637,7 @@ class NoteEditor {
   async addImageBlobs(files) {
     const srcs = [];
     for (const f of files) {
-      const p = tn.pathForFile(f);
+      const p = await tn.pathForFile(f);
       if (p) srcs.push(await tn.assets.saveFile(this.note.id, p));
       else srcs.push(await tn.assets.saveData(this.note.id, await blobToDataUrl(f)));
     }

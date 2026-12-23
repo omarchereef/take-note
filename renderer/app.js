@@ -183,7 +183,7 @@ const App = {
       e.preventDefault();
       for (const f of Array.from(e.dataTransfer.files)) {
         if (f.type.startsWith('image/')) continue;
-        const p = tn.pathForFile(f);
+        const p = await tn.pathForFile(f);
         if (p) await this.openPath(p);
       }
     });
@@ -451,7 +451,7 @@ const App = {
       ed ? '-' : null,
       ed ? { label: t('closeTab'), key: 'Ctrl+W', action: () => this.closeTab(ed.tab) } : null,
       { label: t('settings'), icon: 'settings', action: () => this.showSettings() },
-      { label: t('exit'), action: () => window.close() }
+      { label: t('exit'), action: () => tn.window.close() }
     ], 0, 0, anchor);
   },
   editMenu(anchor, x = 0, y = 0) {
@@ -463,8 +463,8 @@ const App = {
       '-',
       { label: t('cut'), key: 'Ctrl+X', action: run('cut') },
       { label: t('copy'), icon: 'copy', key: 'Ctrl+C', action: run('copy') },
-      { label: t('paste'), key: 'Ctrl+V', action: () => { ed?.focus(); document.execCommand('paste'); } },
-      ed instanceof NoteEditor ? { label: t('pastePlain'), key: 'Ctrl+Shift+V', action: () => { this.pastePlainNext = true; ed.focus(); document.execCommand('paste'); } } : null,
+      { label: t('paste'), key: 'Ctrl+V', action: () => { if (ed) tn.paste(ed.body || ed.ta); } },
+      ed instanceof NoteEditor ? { label: t('pastePlain'), key: 'Ctrl+Shift+V', action: () => { this.pastePlainNext = true; tn.paste(ed.body); } } : null,
       '-',
       { label: t('find'), icon: 'search', key: 'Ctrl+F', action: () => this.openFind(false) },
       { label: t('replace'), key: 'Ctrl+H', action: () => this.openFind(true) },

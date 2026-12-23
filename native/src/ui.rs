@@ -22,6 +22,8 @@ use windows::{
 
 const BAR: f32 = 40.;
 const STATUS: f32 = 28.;
+/// the timer that saves (1 is the caret's)
+const SAVE: usize = 2;
 const LOGO: &[u8] = include_bytes!("../../renderer/icon.png");
 
 #[derive(Clone, PartialEq, Debug)]
@@ -316,7 +318,7 @@ impl App {
         let (words, chars) = o.words();
         put(&mut x, &format!("{words} {}", t("words", ar)));
         put(&mut x, &format!("{chars} {}", t("chars", ar)));
-        let right = [t("saved", ar), if ar { "\u{200e}100%\u{200e}" } else { "Auto" }, if ar { "Auto" } else { "100%" }];
+        let right = [t(if o.failed { "saveError" } else if o.touched { "saving" } else { "saved" }, ar), if ar { "\u{200e}100%\u{200e}" } else { "Auto" }, if ar { "Auto" } else { "100%" }];
         let mut x = q.w - 14. - right.iter().map(|s| g.width(s, 12., 400) + 18.).sum::<f32>();
         for s in right { put(&mut x, s); }
     }
@@ -331,6 +333,7 @@ impl App {
     }
     fn activate(&mut self, i: Option<usize>) {
         self.stop();
+        self.save_all();
         self.active = i;
         self.caret_on = i.is_some();
         unsafe {
@@ -347,14 +350,14 @@ impl App {
         match act {
             Act::Home => self.activate(None),
             Act::Tab(i) => self.activate(Some(i)),
-            Act::Close(i) => { self.tabs.remove(i); let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) }); self.activate(next); }
+            Act::Close(i) => { if self.tabs[i].touched && !self.save_all() && !self.lose() { return self.redraw() } self.tabs.remove(i); let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) }); self.activate(next); }
             Act::Nav(f) => { self.stop(); self.filter = f; self.scroll.set(0.); }
             Act::Fold(g) => if !self.collapsed.remove(&g) { self.collapsed.insert(g); },
             // kept in memory only: this trial does not write settings
             Act::Show(v) => self.settings["libraryShow"] = v.into(),
             Act::View(v) => self.settings["libraryView"] = v.into(),
             Act::Note(id) => if self.filter != Filter::Trash { self.open_note(&id) },
-            Act::Check(i) => { let o = &mut self.tabs[self.active.unwrap()]; if let Kind::Check(on) = o.doc.paras[i].kind { o.doc.paras[i].kind = Kind::Check(!on); o.drop_layouts(); } }
+            Act::Check(i) => { let o = &mut self.tabs[self.active.unwrap()]; o.doc.toggle(i); o.drop_layouts(); o.touched = true; self.save_soon(); }
             Act::OpenDir => unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(self.store.root()), None, None, SW_SHOWNORMAL); },
             Act::Min => unsafe { let _ = ShowWindow(h, SW_MINIMIZE); },
             Act::Max => unsafe { let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
@@ -364,6 +367,8 @@ impl App {
         }
         self.redraw();
     }
+    /// Asks before changes that cannot be saved are given up.
+    fn lose(&self) -> bool { unsafe { MessageBoxW(Some(self.g.hwnd), &HSTRING::from(t("closeAnyway", self.ar)), w!("TakeNote"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES } }
     fn scroll_now(&self) -> f32 { self.active.map_or(self.scroll.get(), |i| self.tabs[i].scroll) }
     /// Height of the part that scrolls.
     fn window(&self) -> f32 { if self.active.is_some() { self.view().h } else { self.view_h.get() } }
@@ -431,7 +436,25 @@ impl App {
         unsafe { SetTimer(Some(self.g.hwnd), 1, GetCaretBlinkTime().clamp(200, 2000), None); }
         self.redraw();
     }
-    fn type_text(&mut self, text: &str) { if let Some(i) = self.active { self.tabs[i].type_text(text); self.reveal(); } }
+    fn type_text(&mut self, text: &str) { if let Some(i) = self.active { self.tabs[i].type_text(text); self.save_soon(); self.reveal(); } }
+
+    // ---------- saving ----------
+    /// Saves once nothing changed for 0.7 s.
+    fn save_soon(&self) { unsafe { SetTimer(Some(self.g.hwnd), SAVE, 700, None); } }
+    /// Saves every changed note now. False when a file could not be written.
+    fn save_all(&mut self) -> bool {
+        unsafe { let _ = KillTimer(Some(self.g.hwnd), SAVE); }
+        let (mut ok, mut any) = (true, false);
+        for o in &mut self.tabs {
+            if !o.touched { continue }
+            any = true;
+            if o.save(&mut self.store, self.ar).is_err() { ok = false; }
+        }
+        if any { self.notes = self.store.list_notes().unwrap_or_default(); self.redraw(); }
+        // a file held by another program is free again soon
+        if !ok { unsafe { SetTimer(Some(self.g.hwnd), SAVE, 5000, None); } }
+        ok
+    }
     fn key(&mut self, vk: VIRTUAL_KEY) {
         let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
         let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
@@ -559,9 +582,13 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     _ => {}
                 });
             }
+            WM_TIMER if wp.0 == SAVE => { with(|a| a.save_all()); }
             WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; a.redraw_page() }); }
             WM_SETFOCUS => { with(|a| if a.active.is_some() { a.activate(a.active) }); }
             WM_KILLFOCUS => { with(|a| { let _ = KillTimer(Some(h), 1); a.caret_on = false; a.redraw() }); }
+            WM_CLOSE => if with(|a| a.save_all() || a.lose()).unwrap_or(true) { let _ = DestroyWindow(h); },
+            // Windows is shutting down
+            WM_QUERYENDSESSION => { with(|a| a.save_all()); return LRESULT(1) }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, m, wp, lp),
         }

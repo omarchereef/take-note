@@ -1,5 +1,5 @@
 // Compares two TakeNote builds on this Windows machine: start time, memory, CPU at idle and while typing.
-// A file called take-note-native.exe is driven through its window instead of a debugging port. It does not save notes.
+// A file called take-note-native.exe is driven through its window instead of a debugging port.
 //   node tests/bench.mjs name=path\to\TakeNote.exe name=path\to\TakeNote.exe
 // Memory and CPU are summed over the app and every process below it (Electron helpers, WebView2).
 // WebView2 builds need the debugging port set by policy, see .github/workflows/release.yml.
@@ -62,6 +62,7 @@ function native(exe) {
     open: () => run(`$xy=[IntPtr](520*65536+340); [void][W.U]::PostMessage($h,0x201,[IntPtr]1,$xy); [void][W.U]::PostMessage($h,0x202,[IntPtr]0,$xy); '=ok'`),
     wheel: (d) => run(`[void][W.U]::PostMessage($h,0x20A,[IntPtr](${d}*65536),[IntPtr](500*65536+700)); '=ok'`),
     type: (c) => run(`[void][W.U]::PostMessage($h,0x102,[IntPtr]${c.charCodeAt(0)},[IntPtr]1); '=ok'`),
+    quit: () => run(`[void][W.U]::PostMessage($h,0x10,[IntPtr]0,[IntPtr]0); '=ok'`),
     shot: (f) => run(`$b=New-Object Drawing.Bitmap 1280,800; [Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size); $b.Save('${f}'); '=ok'`),
     close: () => helper.stdin.end(),
   };
@@ -105,10 +106,15 @@ for (let run = 0; run <= RUNS; run++) for (const [name, exe] of run % 2 ? builds
   const d = usage(app.pid), td = performance.now();
   Object.assign(r, { cpuTyping: (d.cpu - c.cpu) / (td - tc) * 100, memNote: d.mem });
   if (nat && run === 1) await nat.shot(path.resolve('native-note.png'));
+  // what was typed must be in the file, the last letter too when the window closes right after it
+  await sleep(2000);
+  const file = () => { const n = nat ? 199 : 7; return JSON.parse(fs.readFileSync(path.join(notes, `Folder ${n % 5}`, `Note ${n}.tnote`), 'utf8')); };
+  r.saved = /ب{5} ب{5}/.test(file().html) && /ب{5} ب{5}/.test(file().text) && file().html.endsWith('<p>سطر عربي فيه بعض الكلمات</p><p>A line of English text with some words</p>') && file().icon === (nat ? ICONS[199 % 7] : ICONS[0]);
+  if (nat) { await nat.type('Z'); await nat.quit(); await sleep(1500); r.savedOnClose = file().text.includes('Z'); }
   (nat || page).close();
-  ps(`Stop-Process -Id ${app.pid} -Force; Start-Sleep 2; Get-Process TakeNote,take-note-native,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1`);
+  ps(`Stop-Process -Id ${app.pid} -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Get-Process TakeNote,take-note-native,msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1`);
   if (run) (results[name] ??= []).push(r); // the first run only warms the disk cache
   console.log(run ? `run ${run}` : 'warm-up', name, JSON.stringify(r, (_, v) => (typeof v === 'number' ? +v.toFixed(2) : v)));
 }
 console.log('\nmedian of ' + RUNS + ' runs (CPU: % of one core; memory: private working set, MB; start: ms)');
-console.table(Object.fromEntries(Object.entries(results).map(([n, l]) => [n, Object.fromEntries(Object.keys(l[0]).map((k) => [k, +mid(l.map((r) => r[k])).toFixed(2)]))])));
+console.table(Object.fromEntries(Object.entries(results).map(([n, l]) => [n, Object.fromEntries(Object.keys(l[0]).map((k) => [k, typeof l[0][k] === 'boolean' ? l.every((r) => r[k]) : +mid(l.map((r) => r[k])).toFixed(2)]))])));

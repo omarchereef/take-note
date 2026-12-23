@@ -36,6 +36,7 @@ pub fn t(key: &str, ar: bool) -> &'static str {
         "both" => ("Both", "الكل"), "new" => ("New note", "ملاحظة جديدة"), "file" => ("File", "ملف"), "edit" => ("Edit", "تحرير"), "view" => ("View", "عرض"), "support" => ("Support", "الدعم"),
         "untitled" => ("Untitled", "بدون عنوان"), "title" => ("Title", "العنوان"), "edited" => ("Edited", "آخر تعديل"), "noFolder" => ("No folder", "بدون مجلد"),
         "addIcon" => ("Add icon", "إضافة أيقونة"), "addCover" => ("Add cover", "إضافة غلاف"), "paper" => ("Paper", "الورقة"), "words" => ("words", "كلمة"), "chars" => ("characters", "حرف"),
+        "saving" => ("Saving…", "جارٍ الحفظ…"), "saveError" => ("Not saved", "لم يُحفظ"), "copy" => ("copy", "نسخة"), "closeAnyway" => ("Some changes could not be saved. Close anyway and lose them?", "تعذّر حفظ بعض التغييرات. هل تريد الإغلاق وفقدانها؟"),
         "saved" => ("Saved", "تم الحفظ"), "empty" => ("No notes here yet", "لا توجد ملاحظات هنا بعد"), "trashEmpty" => ("The recycle bin is empty", "سلة المحذوفات فارغة"),
         "body" => ("Start writing, or type / for blocks…", "ابدأ الكتابة، أو اكتب / لإدراج عنصر…"), "plex" => ("IBM Plex Sans Arabic (built-in)", "IBM Plex Sans Arabic (مدمج)"),
         "w100" => ("Thin", "رفيع جدًا"), "w200" => ("Extra Light", "رفيع"), "w300" => ("Light", "خفيف"), "w400" => ("Regular", "عادي"), "w500" => ("Medium", "متوسط"),

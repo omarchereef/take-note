@@ -17,6 +17,8 @@ pub struct Line { layout: Option<IDWriteTextLayout>, rtl: bool, list_rtl: bool, 
 pub struct Open {
     pub note: Value, pub doc: Doc, pub lines: Vec<Line>, pub scroll: f32, pub content_h: f32, pub goal_x: Option<f32>,
     width: f32, size: f32, weight: u16, line: f32, count: (usize, usize),
+    /// changed since the last save, and whether that save failed
+    pub touched: bool, pub failed: bool,
 }
 
 impl Open {
@@ -26,7 +28,7 @@ impl Open {
         let pick = |k: &str, d: &str| note["font"][k].as_f64().or(settings[d].as_f64());
         Open {
             size: pick("size", "fontSize").unwrap_or(16.) as f32, weight: pick("weight", "fontWeight").unwrap_or(400.) as u16, line: settings["lineHeight"].as_f64().unwrap_or(1.7) as f32,
-            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0.,
+            lines: doc.paras.iter().map(|_| Line::default()).collect(), count: doc.count(), doc, note, scroll: 0., content_h: 0., goal_x: None, width: 0., touched: false, failed: false,
         }
     }
     pub fn font(&self, settings: &Value) -> String { let f = s(&self.note["font"], "family"); if f.is_empty() { s(settings, "fontFamily") } else { f }.into() }
@@ -208,6 +210,31 @@ impl Open {
         if self.doc.paras[first].cell.is_some() { for (l, p) in self.lines.iter_mut().zip(&self.doc.paras) { if p.cell.is_some() { l.layout = None; } } }
         self.goal_x = None;
         self.count = self.doc.count();
+        self.touched = true;
+    }
+    /// Writes the note to its file. Another program may have changed that file meanwhile: then this text goes to a copy.
+    pub fn save(&mut self, store: &mut crate::store::Store, ar: bool) -> Result<(), String> {
+        if !self.touched { return Ok(()) }
+        let mut n = self.note.clone();
+        n["html"] = self.doc.to_html().into();
+        n["text"] = self.doc.saved_text().into();
+        if let Some(disk) = store.read_note(s(&n, "id")).map_err(|e| format!("{e:?}"))? {
+            if disk["updated"].as_f64() != self.note["updated"].as_f64() && disk["html"] != self.note["html"] {
+                n["id"] = crate::store::uid().into();
+                n["title"] = format!("{} ({})", s(&n, "title"), t("copy", ar)).trim().into();
+            } else {
+                // what is not edited here stays as the file has it
+                for k in ["title", "pinned", "color", "font", "icon", "cover", "paper", "pattern", "folder"] { n[k] = disk[k].clone(); }
+            }
+        }
+        n["updated"] = crate::store::now_ms().into();
+        let r = store.save_note(&n).map_err(|e| format!("{e:?}"));
+        self.failed = r.is_err();
+        let r = r?;
+        n["folder"] = r["folder"].clone(); n["path"] = r["path"].clone();
+        self.note = n;
+        self.touched = false;
+        Ok(())
     }
     /// Words and letters with the title, for the status bar.
     pub fn words(&self) -> (usize, usize) { let n = s(&self.note, "title"); (self.count.0 + n.split_whitespace().count(), self.count.1 + n.encode_utf16().count()) }

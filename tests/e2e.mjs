@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const exe = process.argv[2];
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'takenote-e2e-'));
+const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'takenote-e2e-')));
 const notes = path.join(home, 'notes');
 const appdata = path.join(process.env.APPDATA, 'TakeNote');
 if (fs.existsSync(appdata)) throw new Error(`${appdata} exists: this test only runs on a clean machine`);
@@ -87,10 +87,10 @@ await check('pastes text and pictures from the menu', async () => {
     return wait(()=>ed.body.querySelectorAll('img').length===n+1)`);
 });
 await check('a dropped text file opens with its path', async () => {
-  await ev('App.showLibrary()');
+  await ev(`App.showLibrary();const f=tn.pathForFile;tn.pathForFile=async(x)=>{const p=await f(x);window.__drop=[x.name,x.type,p,typeof window.chrome?.webview?.postMessageWithAdditionalObjects];return p;}`);
   const data = { items: [], files: [dropped], dragOperationsMask: 1 };
   for (const type of ['dragEnter', 'dragOver', 'drop']) await send('Input.dispatchDragEvent', { type, x: 600, y: 400, data });
-  return ev(`${wait} return (await wait(()=>App.activeEditor()?.ta?.value==='dropped file'))&&App.activeTab().filePath===${JSON.stringify(dropped)}`);
+  return ev(`${wait} return (await wait(()=>App.activeEditor()?.ta?.value==='dropped file'&&App.activeTab().filePath===${JSON.stringify(dropped)}))||[window.__drop,App.activeTab()?.filePath]`);
 });
 await check('a second start opens its file here', async () => {
   const code = await new Promise((r) => start(second).on('exit', r));

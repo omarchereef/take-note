@@ -107,6 +107,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Write to a temporary file first, so a crash never leaves a half-written note.
 fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     mute();
+    replace_file(file, data)
+}
+fn replace_file(file: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", random_hex(3)));
     let tmp = PathBuf::from(tmp);
@@ -300,7 +303,7 @@ impl Store {
 
     // ---------- settings & session ----------
     fn persist_settings(&self) {
-        let _ = write_atomic(&self.settings_path, &serde_json::to_vec_pretty(&self.settings).unwrap());
+        let _ = replace_file(&self.settings_path, &serde_json::to_vec_pretty(&self.settings).unwrap());
     }
     pub fn settings(&self) -> Value {
         self.settings.clone()
@@ -318,7 +321,7 @@ impl Store {
         read_json(&self.session_path).unwrap_or(Value::Null)
     }
     pub fn save_session(&self, data: &Value) -> Res<()> {
-        write_atomic(&self.session_path, &serde_json::to_vec(data).unwrap()).map_err(err)
+        replace_file(&self.session_path, &serde_json::to_vec(data).unwrap()).map_err(err)
     }
 
     // ---------- folders ----------

@@ -1,9 +1,10 @@
 //! The window: title bar with tabs, command bar, status bar, mouse and keyboard.
 use crate::{
     doc::{direction, Kind, Pos},
-    gfx::{r, rgb, Align, Face, Gfx, R},
+    gfx::{fade, r, rgb, Align, Face, Gfx, R},
     library::s,
     look::{t, Theme, DARK, LIGHT},
+    motion::{Glide, Motion},
     note::Open,
     store::Store,
 };
@@ -36,6 +37,7 @@ pub struct App {
     pub scroll: Cell<f32>, pub content_h: Cell<f32>, pub view_h: Cell<f32>, pub clip: Cell<R>, pub mouse: Cell<(f32, f32)>,
     hits: RefCell<Vec<(R, Act)>>, hovered: Option<Act>, thumb: Cell<R>, grab: Option<(f32, f32)>,
     pub caret_on: bool, selecting: bool, high: u16, painted: bool,
+    pub motion: Motion, glide: Option<Glide>,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -49,6 +51,7 @@ impl App {
             g, store, settings, notes: vec![], trash: vec![], folders: vec![], folder_meta: Value::Null, groups: vec![], collapsed: HashSet::new(), filter: Filter::All, ar, dark, c: if dark { DARK } else { LIGHT },
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), grab: None, caret_on: true, selecting: false, high: 0, painted: false,
+            motion: Motion::new(animated()), glide: None,
         };
         a.notes = a.store.list_notes().unwrap_or_default();
         a.trash = a.store.list_trash();
@@ -73,12 +76,15 @@ impl App {
         self.hits.borrow_mut().push((q, act));
         q.has(self.mouse.get())
     }
-    /// 0: right, 1: down, 2: left
-    pub fn chevron(&self, q: R, way: u8, c: crate::gfx::Color) {
+    /// Points to the right, turned by `deg` clockwise.
+    pub fn chevron(&self, q: R, deg: f32, c: crate::gfx::Color) {
         let (x, y, k) = (q.x + q.w / 2., q.y + q.h / 2., q.w * 0.25);
-        let p = match way { 1 => [(-k, -k / 2.), (0., k / 2.), (k, -k / 2.)], 2 => [(k / 2., -k), (-k / 2., 0.), (k / 2., k)], _ => [(-k / 2., -k), (k / 2., 0.), (-k / 2., k)] };
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let p = [(-k / 2., -k), (k / 2., 0.), (-k / 2., k)].map(|(x, y): (f32, f32)| (x * cos - y * sin, x * sin + y * cos));
         for i in 0..2 { self.g.line((x + p[i].0, y + p[i].1), (x + p[i + 1].0, y + p[i + 1].1), 1.1, c); }
     }
+    /// A distance in whole pixels of the screen: text and pictures stay sharp while they scroll.
+    pub fn whole(&self, y: f32) -> f32 { let k = self.g.dpi(); (y * k).round() / k }
     pub fn scrollbar(&self, q: R, scroll: f32, content: f32) {
         if content <= q.h { return self.thumb.set(R::default()) }
         let h = (q.h * q.h / content).max(24.);
@@ -119,6 +125,12 @@ impl App {
     fn paint(&mut self) {
         if self.g.begin().is_err() { return }
         self.hits.borrow_mut().clear();
+        self.motion.busy.set(false);
+        if let Some(mut m) = self.glide.take() {
+            let next = m.step(self.scroll_now());
+            self.set_scroll(next.unwrap_or(m.to));
+            if next.is_some() { self.glide = Some(m); self.motion.busy.set(true); }
+        }
         let v = self.view();
         if let Some(i) = self.active {
             let mut o = self.tabs.swap_remove(i);
@@ -136,6 +148,7 @@ impl App {
         self.paint_commands(w);
         if v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         if !self.g.end() { self.lost(); return self.redraw(); }
+        if self.motion.busy.get() { self.redraw(); }
         if !self.painted { self.painted = true; unsafe { let _ = SetWindowTextW(self.g.hwnd, w!("TakeNote - ready")); } }
     }
     fn lost(&mut self) { self.g.reset(); for o in &mut self.tabs { o.drop_layouts(); } }
@@ -147,13 +160,15 @@ impl App {
         // tabs are placed left to right in both languages
         let tab = |x: f32, w: f32, on: bool, act: Act| {
             let b = r(x, 6., w, 34.);
-            let hot = self.hot(b, act);
+            let hot = self.hot(b, act.clone());
             if on {
                 g.clip(r(x - 2., 0., w + 4., 40.));
                 g.fill_round(r(x - 1., 5., w + 2., 50.), 9., c.stroke);
                 g.fill_round(r(x, 6., w, 50.), 8., c.layer);
                 g.unclip();
-            } else if hot { g.clip(b); g.fill_round(r(x, 6., w, 50.), 8., c.hover); g.unclip(); }
+            }
+            let k = self.motion.ease(&format!("tab {act:?}"), (hot && !on) as u8 as f32, 120.);
+            if k > 0. && !on { g.clip(b); g.fill_round(r(x, 6., w, 50.), 8., fade(c.hover, k)); g.unclip(); }
             if on { c.text } else { c.text2 }
         };
         let faded = |k: [f32; 4]| [k[0], k[1], k[2], 0.85];
@@ -301,6 +316,7 @@ impl App {
         self.activate(Some(self.tabs.len() - 1));
     }
     fn activate(&mut self, i: Option<usize>) {
+        self.glide = None;
         self.active = i;
         self.caret_on = i.is_some();
         unsafe {
@@ -318,7 +334,7 @@ impl App {
             Act::Home => self.activate(None),
             Act::Tab(i) => self.activate(Some(i)),
             Act::Close(i) => { self.tabs.remove(i); let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) }); self.activate(next); }
-            Act::Nav(f) => { self.filter = f; self.scroll.set(0.); }
+            Act::Nav(f) => { self.glide = None; self.filter = f; self.scroll.set(0.); }
             Act::Fold(g) => if !self.collapsed.remove(&g) { self.collapsed.insert(g); },
             // kept in memory only: this trial does not write settings
             Act::Show(v) => self.settings["libraryShow"] = v.into(),
@@ -337,9 +353,17 @@ impl App {
     fn scroll_now(&self) -> f32 { self.active.map_or(self.scroll.get(), |i| self.tabs[i].scroll) }
     /// Height of the part that scrolls.
     fn window(&self) -> f32 { if self.active.is_some() { self.view().h } else { self.view_h.get() } }
-    fn scroll_to(&mut self, y: f32) {
-        let h = self.window();
-        match self.active { Some(i) => { let o = &mut self.tabs[i]; o.scroll = y.clamp(0., (o.content_h - h).max(0.)) } None => self.scroll.set(y.clamp(0., (self.content_h.get() - h).max(0.))) }
+    fn scroll_max(&self) -> f32 { (self.active.map_or(self.content_h.get(), |i| self.tabs[i].content_h) - self.window()).max(0.) }
+    fn set_scroll(&mut self, y: f32) {
+        let y = y.clamp(0., self.scroll_max());
+        match self.active { Some(i) => self.tabs[i].scroll = y, None => self.scroll.set(y) }
+    }
+    fn scroll_to(&mut self, y: f32) { self.glide = None; self.set_scroll(y); self.redraw(); }
+    /// Moves by `dy` smoothly. Steps that follow each other add up.
+    fn scroll_by(&mut self, dy: f32) {
+        let to = (self.glide.map_or(self.scroll_now(), |g| g.to) + dy).clamp(0., self.scroll_max());
+        if self.motion.off { return self.scroll_to(to) }
+        match &mut self.glide { Some(g) => g.to = to, None => self.glide = Some(Glide::new(to)) }
         self.redraw();
     }
     fn under(&self, p: (f32, f32)) -> Option<Act> { self.hits.borrow().iter().rev().find(|h| h.0.has(p)).map(|h| h.1.clone()) }
@@ -382,6 +406,7 @@ impl App {
     }
     fn reveal(&mut self) {
         let Some(i) = self.active else { return };
+        self.glide = None;
         let v = self.view();
         let mut o = self.tabs.remove(i);
         self.arrange_note(&mut o, v);
@@ -398,7 +423,7 @@ impl App {
         let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
         let page = self.window() - 40.;
         let Some(n) = self.active else {
-            match vk { VK_NEXT => self.scroll_to(self.scroll_now() + page), VK_PRIOR => self.scroll_to(self.scroll_now() - page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), _ => {} }
+            match vk { VK_NEXT => self.scroll_by(page), VK_PRIOR => self.scroll_by(-page), VK_HOME => self.scroll_to(0.), VK_END => self.scroll_to(1e9), _ => {} }
             return;
         };
         if ctrl && vk == VK_W { return self.run(Act::Close(n)) }
@@ -460,6 +485,12 @@ fn set_clipboard(h: HWND, s: &str) {
     }
 }
 
+/// "Show animations in Windows"
+fn animated() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
+    on.as_bool()
+}
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f)) }
 
 extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -495,7 +526,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
             }
             WM_GETMINMAXINFO => { let i = &mut *(lp.0 as *mut MINMAXINFO); i.ptMinTrackSize = POINT { x: (520. * dpi) as i32, y: (360. * dpi) as i32 }; }
-            WM_MOUSEWHEEL => { with(|a| { let y = a.scroll_now() - (wp.0 >> 16) as i16 as f32 * 100. / 120.; a.scroll_to(y) }); }
+            WM_MOUSEWHEEL => { with(|a| { a.scroll_by((wp.0 >> 16) as i16 as f32 * -100. / 120.) }); }
             WM_LBUTTONDOWN => { with(|a| a.down(xy)); }
             WM_MOUSEMOVE => {
                 let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 });

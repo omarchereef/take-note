@@ -1,7 +1,7 @@
 //! One open note: cover, icon, title, text with its formatting, and typing.
 use crate::{
     doc::{direction, Cell, Doc, Kind, Pos},
-    gfx::{measure, r, Align, Face, Gfx, R},
+    gfx::{fade, measure, r, Align, Face, Gfx, R},
     library::s,
     look::{asset, cover, date, pattern, t, Theme},
     ui::{Act, App},
@@ -253,8 +253,8 @@ impl App {
         g.clip(q);
         self.clip.set(q);
         if let Some(k) = crate::svg::color(paper) { g.fill(q, k); }
-        pattern(g, s(note, "pattern"), q, o.scroll);
-        let oy = q.y - o.scroll; // page to window
+        pattern(g, s(note, "pattern"), q, self.whole(o.scroll));
+        let oy = q.y - self.whole(o.scroll); // page to window
         let (ch, row, ty, _) = self.head(o);
         if ch > 0. && oy + ch > q.y { cover(g, &self.store, s(note, "cover"), r(a.x, oy, a.w, ch)); }
         let col = r(x, oy, w, 0.);
@@ -269,16 +269,18 @@ impl App {
             g.emoji(icon, 56., b);
             bx = iw + 6.;
         }
-        if self.mouse.get().1 > oy + ch && q.has(self.mouse.get()) {
-            for (k, img, show) in [("addIcon", "", icon.is_empty()), ("addCover", "image", ch == 0.), ("paper", "paint_brush", true)] {
+        let seen = self.mouse.get().1 > oy + ch && q.has(self.mouse.get());
+        let k = self.motion.ease("addbar", seen as u8 as f32, 150.);
+        if k > 0. {
+            for (name, img, show) in [("addIcon", "", icon.is_empty()), ("addCover", "image", ch == 0.), ("paper", "paint_brush", true)] {
                 if !show { continue }
-                let label = if img.is_empty() { format!("☺ {}", t(k, ar)) } else { t(k, ar).to_string() };
+                let label = if img.is_empty() { format!("☺ {}", t(name, ar)) } else { t(name, ar).to_string() };
                 let i = if img.is_empty() { 0. } else { 20. };
                 let bw = g.width(&label, 13., 400) + 16. + i;
                 let b = self.at(col, bx, row - 28., bw, 28.);
-                let hot = self.hot(b, Act::Inert(k));
-                if hot { g.fill_round(b, 4., c.hover); }
-                let ink = if hot { c.text2 } else { c.text3 };
+                let hot = self.hot(b, Act::Inert(name));
+                if hot { g.fill_round(b, 4., fade(c.hover, k)); }
+                let ink = fade(if hot { c.text2 } else { c.text3 }, k);
                 if !img.is_empty() { g.icon(img, self.at(b, 8., 7., 14., 14.), ink); }
                 g.text(&label, Face::Ui, 13., 400, ink, self.at(b, 8. + i, 0., bw - 14. - i, 28.), self.start());
                 bx += bw + 4.;

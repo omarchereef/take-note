@@ -1,6 +1,6 @@
 //! Drawing with Direct2D, text with DirectWrite, pictures with WIC.
 use crate::svg::{self, Drawing, Seg};
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap, hash::{Hash, Hasher}, path::Path};
 use windows::{
     core::{w, Interface, Result, HSTRING, PCWSTR},
     Win32::{
@@ -15,6 +15,9 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub type Color = [f32; 4];
 pub const fn rgb(c: u32) -> Color { [(c >> 16 & 255) as f32 / 255., (c >> 8 & 255) as f32 / 255., (c & 255) as f32 / 255., 1.] }
 pub const fn rgba(c: u32, a: f32) -> Color { let [r, g, b, _] = rgb(c); [r, g, b, a] }
+/// From `a` to `b`, `k` of the way.
+pub fn mix(a: Color, b: Color, k: f32) -> Color { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k) }
+pub fn fade(c: Color, k: f32) -> Color { [c[0], c[1], c[2], c[3] * k] }
 pub fn d2c(c: Color) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -40,7 +43,7 @@ const ICONS: &str = include_str!("../../renderer/icons.js");
 
 pub struct Gfx {
     pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
-    screen: Option<ID2D1HwndRenderTarget>, t: Option<ID2D1RenderTarget>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
+    screen: Option<ID2D1HwndRenderTarget>, t: RefCell<Option<ID2D1RenderTarget>>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
     system: IDWriteFontCollection, plex: Option<IDWriteFontCollection1>,
     /// the first installed interface font, and the note font (None: the built-in one)
     ui: HSTRING, pub note: Option<HSTRING>, note_arabic: bool,
@@ -49,6 +52,8 @@ pub struct Gfx {
     icons: RefCell<HashMap<&'static str, (ID2D1PathGeometry, f32)>>,
     /// covers and pictures at the size they are shown, dropped when unused for a while
     art: RefCell<HashMap<String, (ID2D1Bitmap, u32)>>, frame: u32,
+    /// texts laid out for the last frames, by a hash of all that shapes them
+    texts: RefCell<HashMap<u64, (IDWriteTextLayout, (f32, f32), u32)>>,
 }
 
 pub fn is_arabic(c: u16) -> bool { matches!(c, 0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0x200C..=0x200E | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC) }
@@ -64,8 +69,8 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: None, brush: None, round, system, plex: None,
-                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0,
+                hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
+                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
     }
@@ -87,7 +92,7 @@ impl Gfx {
                     &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_NONE },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
-                self.t = Some(s.cast()?);
+                self.t = RefCell::new(Some(s.cast()?));
                 self.screen = Some(s);
             }
             self.frame += 1;
@@ -100,12 +105,13 @@ impl Gfx {
         let ok = unsafe { self.t().EndDraw(None, None) }.is_ok();
         let f = self.frame;
         self.art.borrow_mut().retain(|_, a| a.1 + 40 > f);
+        self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);
         if !ok { self.reset(); }
         ok
     }
-    pub fn reset(&mut self) { self.screen = None; self.t = None; self.brush = None; self.art.borrow_mut().clear(); }
+    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); }
     pub fn resize(&mut self, w: u32, h: u32) { if let Some(s) = &self.screen { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } } }
-    fn t(&self) -> &ID2D1RenderTarget { self.t.as_ref().unwrap() }
+    fn t(&self) -> ID2D1RenderTarget { self.t.borrow().clone().unwrap() }
     fn ink(&self, c: Color) -> &ID2D1SolidColorBrush { let b = self.brush.as_ref().unwrap(); unsafe { b.SetColor(&d2c(c)) }; b }
     pub fn brush(&self, c: Color) -> Result<ID2D1SolidColorBrush> { unsafe { self.t().CreateSolidColorBrush(&d2c(c), None) } }
 
@@ -206,7 +212,7 @@ impl Gfx {
             let mut old = Matrix3x2::identity();
             t.GetTransform(&mut old);
             t.SetTransform(&(Matrix3x2 { M11: k, M12: 0., M21: 0., M22: k, M31: x, M32: y } * old));
-            f(t);
+            f(&t);
             t.SetTransform(&old);
         }
     }
@@ -228,6 +234,23 @@ impl Gfx {
         Some(b)
     }
     fn put(&self, b: &ID2D1Bitmap, q: R) { unsafe { self.t().DrawBitmap(b, Some(&q.d()), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) } }
+
+    /// Draws once into a bitmap and shows that from then on, for things that are slow to draw such as round corners over a picture.
+    /// `key` must name all that changes the look, besides the box.
+    pub fn baked(&self, key: &str, q: R, f: impl FnOnce(R)) {
+        // whole pixels of the screen, so that the copy stays sharp
+        let k = self.dpi();
+        let (x, y) = ((q.x * k + 0.01).floor() / k, (q.y * k + 0.01).floor() / k);
+        let b = r(x, y, ((q.x + q.w - x) * k - 0.01).ceil() / k, ((q.y + q.h - y) * k - 0.01).ceil() / k);
+        let own = r(q.x - x, q.y - y, q.w, q.h);
+        let made = self.cached(format!("{key}|{:.2}|{:.2}|{:.2}|{:.2}", own.x, own.y, q.w, q.h), b.w, b.h, |t| {
+            let screen = self.t.replace(Some(t.clone()));
+            f(own);
+            self.t.replace(screen);
+            Ok(())
+        });
+        if let Some(m) = made { self.put(&m, b); }
+    }
 
     /// An illustrated cover: a plain colour, a repeated tile as high as the box and the drawing in the middle.
     pub fn art_cover(&self, name: &str, drawing: &str, tile: &str, back: Color, q: R) {
@@ -326,7 +349,7 @@ impl Gfx {
         self.note = (family != "TN Plex Arabic" && has_family(&self.system, family)).then(|| family.into());
         self.note_arabic = self.note.as_ref().is_some_and(|f| has_letter(&self.system, f, 0x0628));
         if self.plex.is_none() && !(self.note.is_some() && self.note_arabic) { self.plex = self.load_plex().ok(); }
-        self.formats.borrow_mut().clear(); self.metrics.borrow_mut().clear();
+        self.texts.borrow_mut().clear(); self.formats.borrow_mut().clear(); self.metrics.borrow_mut().clear();
     }
     fn load_plex(&self) -> Result<IDWriteFontCollection1> {
         unsafe {
@@ -407,20 +430,36 @@ impl Gfx {
             Ok(l)
         }
     }
+    /// A layout that is kept while it is in use, with its measure. `extra` tells apart what `f` sets.
+    fn kept(&self, k: (&[u16], Face, f32, u16, f32, f32, bool, u8), f: impl FnOnce(&IDWriteTextLayout)) -> Option<(IDWriteTextLayout, (f32, f32))> {
+        let (s, face, size, weight, line, w, rtl, extra) = k;
+        let mut h = std::hash::DefaultHasher::new();
+        (s, face, size.to_bits(), weight, line.to_bits(), w.to_bits(), rtl, extra).hash(&mut h);
+        let mut all = self.texts.borrow_mut();
+        if let Some(a) = all.get_mut(&h.finish()) { a.2 = self.frame; return Some((a.0.clone(), a.1)) }
+        let l = self.layout(s, face, size, weight, line, w, rtl).ok()?;
+        f(&l);
+        let m = measure(&l);
+        all.insert(h.finish(), (l.clone(), m, self.frame));
+        Some((l, m))
+    }
+    /// A paragraph of interface text and its height.
+    pub fn paragraph(&self, s: &[u16], size: f32, line: f32, w: f32, rtl: bool) -> Option<(IDWriteTextLayout, f32)> {
+        self.kept((s, Face::Ui, size, 400, line, w, rtl, 8), |_| ()).map(|l| (l.0, l.1.1))
+    }
     pub fn width(&self, s: &str, size: f32, weight: u16) -> f32 {
         let u: Vec<u16> = s.encode_utf16().collect();
-        self.layout(&u, Face::Ui, size, weight, 0., 1e5, false).map_or(0., |l| measure(&l).0)
+        self.kept((&u, Face::Ui, size, weight, 0., 1e5, false, 9), |_| ()).map_or(0., |l| l.1.0)
     }
     /// One line of interface text in the middle of the box's height, cut with "…" when it does not fit.
     pub fn text(&self, s: &str, face: Face, size: f32, weight: u16, c: Color, q: R, align: Align) {
         let u: Vec<u16> = s.encode_utf16().collect();
         let rtl = crate::doc::direction(&u).unwrap_or(align == Align::Right);
-        let Ok(l) = self.layout(&u, face, size, weight, 0., q.w, rtl) else { return };
-        unsafe {
+        let Some((l, _)) = self.kept((&u, face, size, weight, 0., q.w, rtl, align as u8), |l| unsafe {
             let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if let Ok(dots) = self.dw.CreateEllipsisTrimmingSign(&l) { let _ = l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots); }
+            if let Ok(dots) = self.dw.CreateEllipsisTrimmingSign(l) { let _ = l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots); }
             let _ = l.SetTextAlignment(match (align, rtl) { (Align::Center, _) => DWRITE_TEXT_ALIGNMENT_CENTER, (Align::Left, false) | (Align::Right, true) => DWRITE_TEXT_ALIGNMENT_LEADING, _ => DWRITE_TEXT_ALIGNMENT_TRAILING });
-        }
+        }) else { return };
         self.text_at(&l, q.x, q.y + (q.h - self.content(face, size)) / 2., c);
     }
     pub fn text_at(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color) {
@@ -428,8 +467,8 @@ impl Gfx {
     }
     pub fn emoji(&self, s: &str, size: f32, q: R) {
         let u: Vec<u16> = s.encode_utf16().collect();
-        let Ok(l) = self.layout(&u, Face::Emoji, size, 400, 0., q.w.max(size * 3.), false) else { return };
-        let (x, y) = (q.x + (q.w - measure(&l).0) / 2., q.y + (q.h - self.content(Face::Emoji, size)) / 2.);
+        let Some((l, m)) = self.kept((&u, Face::Emoji, size, 400, 0., q.w.max(size * 3.), false, 7), |_| ()) else { return };
+        let (x, y) = (q.x + (q.w - m.0) / 2., q.y + (q.h - self.content(Face::Emoji, size)) / 2.);
         if self.flat_emoji(s, size, x, y + self.metric(Face::Emoji).0 * size).is_none() { self.text_at(&l, x, y, [0., 0., 0., 1.]); }
     }
     /// The flat drawing of an emoji, as browsers show it; Direct2D alone picks the shaded one.

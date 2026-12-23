@@ -1,5 +1,5 @@
 //! The library: sidebar, folders, note cards and rows.
-use crate::{gfx::{r, rgb, Align, Face, R}, look::{self, count_text, cover, t}, ui::{Act, App, Filter}};
+use crate::{gfx::{fade, mix, r, rgb, Align, Face, R}, look::{self, count_text, cover, t}, ui::{Act, App, Filter}};
 use serde_json::Value;
 
 pub fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
@@ -53,13 +53,14 @@ impl App {
         let mut y = 2.;
         let item = |y: f32, active: bool, icon: &'static str, emoji: &str, label: &str, count: Option<usize>, chevron: Option<bool>, indent: bool, act: Act| {
             let b = r(inner.x, inner.y + y, inner.w, 36.);
-            let hot = self.hot(b, act);
+            let hot = self.hot(b, act.clone());
             if hot || active { g.fill_round(b, 6., c.hover); }
             if active { g.fill_round(self.at(b, 0., 10., 3., 16.), 1.5, c.accent); }
             let mut x = if slim { (b.w - 16.) / 2. } else if indent { 30. } else { 10. };
             if let Some(open) = chevron.filter(|_| !slim) {
                 let q = self.at(b, x - 4. + 2., 12., 12., 12.);
-                self.chevron(q, if open { 1 } else if ar { 2 } else { 0 }, c.text);
+                let shut = self.motion.ease(&format!("fold {act:?}"), !open as u8 as f32, 120.);
+                self.chevron(q, 90. + shut * if ar { 90. } else { -90. }, c.text);
                 x += 18.;
             }
             let i = self.at(b, x, 10., 16., 16.);
@@ -201,7 +202,7 @@ impl App {
         self.content_h.set(h); self.view_h.set(q.h);
         self.g.clip(q);
         self.clip.set(q);
-        self.flow(r(if ar { q.x + q.w - w } else { q.x }, q.y - self.scroll.get(), w, q.h), z, grid, true);
+        self.flow(r(if ar { q.x + q.w - w } else { q.x }, q.y - self.whole(self.scroll.get()), w, q.h), z, grid, true);
         self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
         self.g.unclip();
         self.scrollbar(q, self.scroll.get(), h);
@@ -294,7 +295,7 @@ impl App {
             let b = self.at(q, x0, *y, w, h);
             let hot = self.hot(b, Act::Nav(Filter::Group(s(x, "id").into())));
             g.fill_round(b, 10., c.card);
-            if ch > 0. && g.clip_round(b.inset(1.), [9., 9., 0., 0.]).is_ok() { cover(g, &self.store, s(x, "cover"), r(b.x + 1., b.y + 1., b.w - 2., 64.)); g.unclip_round(); }
+            if ch > 0. { self.art(s(x, "cover"), r(b.x + 1., b.y + 1., b.w - 2., 64.), [9., 9., 0., 0.]); }
             g.border(b, 10., 1., if hot { c.stroke_strong } else { c.stroke });
             let i = self.at(b, 15., 11. + ch, 20., 20.);
             if s(x, "icon").is_empty() { g.icon("apps", i.inset(1.), c.accent) } else { g.emoji(s(x, "icon"), 20., i) }
@@ -306,31 +307,43 @@ impl App {
         *y += h; *margin = 10.;
     }
 
-    fn frame(&self, b: R, act: Act, back: crate::gfx::Color, radius: f32, lift: bool) -> (R, bool) {
+    /// A cover with round corners.
+    fn art(&self, art: &str, q: R, radii: [f32; 4]) {
+        self.g.baked(&format!("{art}|{radii:?}"), q, |q| if self.g.clip_round(q, radii).is_ok() { cover(&self.g, &self.store, art, q); self.g.unclip_round(); });
+    }
+    /// The note's colour along the start side of its box.
+    fn stripe(&self, name: &str, k: crate::gfx::Color, b: R, radius: f32) {
+        let ar = self.ar;
+        self.g.baked(&format!("stripe {name} {ar}"), self.at(b, 0., 0., 4., b.h), |q| if self.g.clip_round(r(if ar { q.x - 36. } else { q.x }, q.y, 40., q.h), [radius; 4]).is_ok() { self.g.fill(q, k); self.g.unclip_round(); });
+    }
+    fn frame(&self, b: R, act: Act, back: crate::gfx::Color, radius: f32, lift: bool) -> (R, f32) {
         let (g, c) = (&self.g, &self.c);
-        let hot = self.hot(b, act);
-        let b = if hot && lift { R { y: b.y - 1., ..b } } else { b };
-        if hot { g.shadow(b, radius, 8., 16., c.shadow); }
+        let hot = self.hot(b, act.clone());
+        let k = self.motion.ease(&format!("card {act:?}"), hot as u8 as f32, 120.);
+        let px = g.dpi();
+        let b = if lift { R { y: b.y - (k * px).round() / px, ..b } } else { b };
+        if k > 0. { g.shadow(b, radius, 8., 16., fade(c.shadow, k)); }
         g.fill_round(b, radius, back);
-        (b, hot)
+        (b, k)
     }
     /// The box that selects a card, shown while the mouse is on it.
-    fn select_box(&self, b: R) {
+    fn select_box(&self, b: R, k: f32) {
         let (g, c) = (&self.g, &self.c);
-        g.shadow(b, 6., 1., 3., [0., 0., 0., 0.15]);
-        g.fill_round(b, 6., c.card);
-        g.border(b, 6., 1.5, c.stroke_strong);
+        if k <= 0. { return }
+        g.shadow(b, 6., 1., 3., [0., 0., 0., 0.15 * k]);
+        g.fill_round(b, 6., fade(c.card, k));
+        g.border(b, 6., 1.5, fade(c.stroke_strong, k));
     }
 
     fn folder_card(&self, b: R, f: &str) {
         let (g, c, ar) = (&self.g, &self.c, self.ar);
         if !self.visible(b.y - 20., b.h + 40.) { return }
-        let (b, hot) = self.frame(b, Act::Nav(Filter::Folder(f.into())), c.card, 8., false);
+        let (b, k) = self.frame(b, Act::Nav(Filter::Folder(f.into())), c.card, 8., false);
         let i = b.inset(1.);
         let art = self.meta(f, "cover");
         let icon = self.meta(f, "icon");
         let place = if art.is_empty() { self.at(i, 16., 18., 40., 40.) } else {
-            if g.clip_round(i, [7., 7., 0., 0.]).is_ok() { cover(g, &self.store, art, r(i.x, i.y, i.w, 70.)); g.unclip_round(); }
+            self.art(art, r(i.x, i.y, i.w, 70.), [7., 7., 0., 0.]);
             self.at(i, 16., 98., 40., 40.)
         };
         if art.is_empty() { g.fill_round(place, 10., c.hover); } else { g.shadow(place, 10., 2., 6., [0., 0., 0., 0.15]); g.fill_round(place, 10., c.card); }
@@ -340,39 +353,39 @@ impl App {
         if art.is_empty() {
             let own: Vec<&Value> = self.notes.iter().filter(|n| s(n, "folder") == f && !(s(n, "cover").is_empty() && s(n, "thumb").is_empty())).take(3).collect();
             if !own.is_empty() { room -= 12. + own.len() as f32 * 16.; }
-            for (k, n) in own.iter().enumerate() {
-                let p = self.at(i, i.w - 16. - 26. - (own.len() - 1 - k) as f32 * 16., 21., 26., 34.);
+            for (j, n) in own.iter().enumerate() {
+                let p = self.at(i, i.w - 16. - 26. - (own.len() - 1 - j) as f32 * 16., 21., 26., 34.);
                 g.shadow(p, 4., 1., 3., [0., 0., 0., 0.15]);
                 g.fill_round(p, 4., c.card);
                 let art = if s(n, "cover").is_empty() { s(n, "thumb") } else { s(n, "cover") };
-                if g.clip_round(p.inset(2.), [2.; 4]).is_ok() { cover(g, &self.store, art, p.inset(2.)); g.unclip_round(); }
+                self.art(art, p.inset(2.), [2.; 4]);
             }
         }
         let ty = place.y - b.y + 3.;
         g.text(f, Face::Ui, 14., 600, c.text, self.at(b, 69., ty, room, 19.), self.own(f));
         g.text(&count_text(self.count_in(f), ar), Face::Ui, 12., 400, c.text3, self.at(b, 69., ty + 21., room, 16.), self.start());
-        g.border(b, 8., 1., if hot { c.stroke_strong } else { c.stroke });
-        if hot { self.select_box(self.at(b, 9., 9., 22., 22.)); }
+        g.border(b, 8., 1., mix(c.stroke, c.stroke_strong, k));
+        self.select_box(self.at(b, 9., 9., 22., 22.), k);
     }
     fn folder_row(&self, b: R, f: &str) {
         let (g, c) = (&self.g, &self.c);
         if !self.visible(b.y, b.h) { return }
         let hot = self.hot(b, Act::Nav(Filter::Folder(f.into())));
-        self.row(b, hot, self.meta(f, "icon"), self.meta(f, "cover"), "folder");
+        self.row(f, b, hot, self.meta(f, "icon"), self.meta(f, "cover"), "folder");
         let meta = count_text(self.count_in(f), self.ar);
         let w = g.width(&meta, 12., 400) + 1.;
         g.text(&meta, Face::Ui, 12., 400, c.text3, self.at(b, b.w - 45. - w, 0., w, 56.), self.start());
         g.text(f, Face::Ui, 14., 600, c.text, self.at(b, 61., 0., b.w - 120. - w, 56.), self.own(f));
     }
-    fn row(&self, b: R, hot: bool, icon: &str, art: &str, fallback: &'static str) {
+    fn row(&self, key: &str, b: R, hot: bool, icon: &str, art: &str, fallback: &'static str) {
         let (g, c) = (&self.g, &self.c);
         g.fill_round(b, 6., if hot { c.card_hover } else { c.card });
         g.border(b, 6., 1., c.stroke);
         let i = self.at(b, 15., 12., 32., 32.);
         if art.is_empty() || !icon.is_empty() && fallback == "note" { g.fill_round(i, 6., c.hover); }
-        else if g.clip_round(i, [6.; 4]).is_ok() { cover(g, &self.store, art, i); g.unclip_round(); }
+        else { self.art(art, i, [6.; 4]); }
         if !icon.is_empty() { g.emoji(icon, 18., i) } else if art.is_empty() { g.icon(fallback, i.inset(8.), c.text) }
-        if hot { self.select_box(self.at(b, b.w - 33., 17., 22., 22.)); }
+        self.select_box(self.at(b, b.w - 33., 17., 22., 22.), self.motion.ease(&format!("row {key}"), hot as u8 as f32, 120.));
     }
 
     fn display_title(&self, n: &Value) -> String {
@@ -388,8 +401,8 @@ impl App {
         let (g, c, ar) = (&self.g, &self.c, self.ar);
         let hot = self.hot(b, Act::Note(s(n, "id").into()));
         let art = if s(n, "cover").is_empty() { s(n, "thumb") } else { s(n, "cover") };
-        self.row(b, hot, s(n, "icon"), art, "note");
-        if let Some(k) = crate::svg::color(s(n, "color")) { if g.clip_round(b.inset(1.), [5.; 4]).is_ok() { g.fill(self.at(b, 1., 1., 4., b.h - 2.), k); g.unclip_round(); } }
+        self.row(s(n, "id"), b, hot, s(n, "icon"), art, "note");
+        if let Some(k) = crate::svg::color(s(n, "color")) { self.stripe(s(n, "color"), k, b.inset(1.), 5.); }
         // date, folder and pin from the far end
         let mut x = b.w - 45.;
         let mut parts = vec![look::date(n["updated"].as_f64().unwrap_or(0.), true, ar)];
@@ -408,18 +421,16 @@ impl App {
         let (g, paper) = (&self.g, s(n, "paper"));
         let c = if paper.is_empty() { self.c } else { self.c.on_paper(paper) };
         let back = crate::svg::color(paper).unwrap_or(c.card);
-        let (b, hot) = self.frame(b, Act::Note(s(n, "id").into()), back, 8., true);
+        let (b, k) = self.frame(b, Act::Note(s(n, "id").into()), back, 8., true);
         let i = b.inset(1.);
         let art = if s(n, "cover").is_empty() { s(n, "thumb") } else { s(n, "cover") };
-        if g.clip_round(i, [7.; 4]).is_ok() {
-            look::pattern(g, s(n, "pattern"), i, 0.);
-            if !art.is_empty() {
-                cover(g, &self.store, art, r(i.x, i.y, i.w, 92.));
-                g.fill(r(i.x, i.y + 91., i.w, 1.), c.stroke);
-            }
-            if let Some(k) = crate::svg::color(s(n, "color")) { g.fill(self.at(i, 0., 0., 4., i.h), k); }
-            g.unclip_round();
+        let pattern = s(n, "pattern");
+        if !pattern.is_empty() { g.baked(&format!("paper {pattern}"), i, |q| if g.clip_round(q, [7.; 4]).is_ok() { look::pattern(g, pattern, q, 0.); g.unclip_round(); }); }
+        if !art.is_empty() {
+            self.art(art, r(i.x, i.y, i.w, 92.), [7., 7., 0., 0.]);
+            g.fill(r(i.x, i.y + 91., i.w, 1.), c.stroke);
         }
+        if let Some(k) = crate::svg::color(s(n, "color")) { self.stripe(s(n, "color"), k, i, 7.); }
         let icon = s(n, "icon");
         let mut y = if art.is_empty() { 12. } else { 104. };
         if !icon.is_empty() {
@@ -437,9 +448,9 @@ impl App {
         for line in Self::preview(n).iter().take(8) {
             if ly > area.y + area.h { break }
             let u: Vec<u16> = line.encode_utf16().collect();
-            let Ok(l) = g.layout(&u, Face::Ui, 12.5, 400, 19.375, w, crate::doc::direction(&u).unwrap_or(false)) else { break };
+            let Some((l, h)) = g.paragraph(&u, 12.5, 19.375, w, crate::doc::direction(&u).unwrap_or(false)) else { break };
             g.text_at(&l, area.x, ly, c.text2);
-            ly += crate::gfx::measure(&l).1;
+            ly += h;
         }
         g.unclip();
         // date · folder
@@ -460,7 +471,7 @@ impl App {
             g.circle(q.x + 12., q.y + 12., 12., c.card);
             g.icon("pin", q.inset(5.5), c.accent);
         }
-        g.border(b, 8., 1., if hot { c.stroke_strong } else { c.stroke });
-        if hot { self.select_box(self.at(b, 9., 9., 22., 22.)); }
+        g.border(b, 8., 1., mix(c.stroke, c.stroke_strong, k));
+        self.select_box(self.at(b, 9., 9., 22., 22.), k);
     }
 }

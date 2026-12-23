@@ -93,7 +93,7 @@ for (let run = 0; run <= RUNS; run++) for (const [name, exe] of run % 2 ? builds
   Object.assign(r, { memLibrary: b.mem, processes: b.count, cpuIdle: (b.cpu - a.cpu) / (tb - ta) * 100 });
   // 100 wheel steps through the library, down and back up
   const e = usage(app.pid), te = performance.now();
-  for (let i = 0; i < 100; i++) { const down = i < 50; await (nat ? nat.wheel(down ? -120 : 120) : page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 700, y: 500, deltaX: 0, deltaY: down ? 100 : -100 })); await sleep(60); }
+  for (let i = 0; i < 100; i++) { const down = i < 50; await (nat ? nat.wheel(down ? -120 : 120) : page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 700, y: 500, deltaX: 0, deltaY: down ? 100 : -100 })); await sleep(60); if (i === 49 && page) r.scrolledTo = await page.ev(`return Math.max(...[...document.querySelectorAll('#lib-list, #lib-list *')].map((e) => e.scrollTop))`); if (i === 49 && nat && run === 1) await nat.shot(path.resolve('native-scrolled.png')); }
   const f = usage(app.pid), tf = performance.now();
   Object.assign(r, { cpuScroll: (f.cpu - e.cpu) / (tf - te) * 100, memScrolled: f.mem });
   await sleep(1000);

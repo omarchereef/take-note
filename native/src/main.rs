@@ -14,6 +14,8 @@ mod gfx;
 mod library;
 #[cfg(windows)]
 mod look;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod motion;
 #[cfg(windows)]
 mod note;
 #[cfg(windows)]

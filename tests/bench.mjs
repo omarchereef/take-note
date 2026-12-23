@@ -13,12 +13,14 @@ const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], 
 
 // the same library for both: 200 notes in 5 folders
 const appdata = path.join(process.env.APPDATA, 'TakeNote'), notes = path.join(process.env.TEMP, 'bench-notes');
+const fill = () => {
 fs.rmSync(notes, { recursive: true, force: true });
 for (let i = 0; i < 200; i++) {
   const dir = path.join(notes, `Folder ${i % 5}`); fs.mkdirSync(dir, { recursive: true });
   const text = Array.from({ length: 30 }, (_, k) => (k % 2 ? 'A line of English text with some words' : 'سطر عربي فيه بعض الكلمات')).join('\n');
   fs.writeFileSync(path.join(dir, `Note ${i}.tnote`), JSON.stringify({ version: 1, id: 'bench' + i, title: `Note ${i}`, text, html: text.split('\n').map((l) => `<p>${l}</p>`).join(''), created: i + 1, updated: i + 1 }));
 }
+};
 fs.mkdirSync(appdata, { recursive: true });
 
 function usage(root) {
@@ -48,7 +50,8 @@ async function attach() {
 
 const mid = (a) => { const s = [...a].sort((x, y) => x - y); return (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2; };
 const results = {};
-for (let run = 0; run <= RUNS; run++) for (const [name, exe] of builds) {
+for (let run = 0; run <= RUNS; run++) for (const [name, exe] of run % 2 ? builds : [...builds].reverse()) {
+  fill(); // typing changes a note: every run starts from the same files
   fs.rmSync(path.join(appdata, 'session.json'), { force: true });
   fs.writeFileSync(path.join(appdata, 'settings.json'), JSON.stringify({ notesDir: notes, theme: 'light', uiLanguage: 'en', checkUpdates: false, windowBounds: { x: 0, y: 0, width: 1000, height: 700 } }));
   const t0 = performance.now();

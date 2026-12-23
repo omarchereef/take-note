@@ -5,7 +5,7 @@ use windows::{
     core::{w, Interface, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::{GENERIC_READ, HWND, RECT},
-        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Imaging::*},
+        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Imaging::*},
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
     },
@@ -24,6 +24,8 @@ pub fn d2c(c: Color) -> D2D1_COLOR_F { D2D1_COLOR_F { r: c[0], g: c[1], b: c[2],
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 pub const fn r(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
 impl R {
+    /// Is `b` inside this box?
+    pub fn holds(&self, b: R) -> bool { b.x >= self.x - 0.01 && b.y >= self.y - 0.01 && b.x + b.w <= self.x + self.w + 0.01 && b.y + b.h <= self.y + self.h + 0.01 }
     pub fn has(&self, (x, y): (f32, f32)) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
     pub fn inset(&self, d: f32) -> R { r(self.x + d, self.y + d, self.w - 2. * d, self.h - 2. * d) }
     fn d(&self) -> D2D_RECT_F { D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h } }
@@ -51,7 +53,7 @@ pub struct Gfx {
     metrics: RefCell<HashMap<Face, (f32, f32)>>,
     icons: RefCell<HashMap<&'static str, (ID2D1PathGeometry, f32)>>,
     /// covers and pictures at the size they are shown, dropped when unused for a while
-    art: RefCell<HashMap<String, (ID2D1Bitmap, u32)>>, frame: u32, pub spent: f64,
+    art: RefCell<HashMap<String, (ID2D1Bitmap, u32)>>, frame: u32,
     /// texts laid out for the last frames, by a hash of all that shapes them
     texts: RefCell<HashMap<u64, (IDWriteTextLayout, (f32, f32), u32)>>,
 }
@@ -70,7 +72,7 @@ impl Gfx {
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
                 hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
-                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, spent: 0., texts: Default::default(),
+                ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
     }
@@ -82,14 +84,16 @@ impl Gfx {
         unsafe { let _ = GetClientRect(self.hwnd, &mut q); }
         (q.right as f32 / self.dpi(), q.bottom as f32 / self.dpi())
     }
+    /// Nothing is on the window yet: all must be painted.
+    pub fn fresh(&self) -> bool { self.screen.is_none() }
     pub fn begin(&mut self) -> Result<()> {
         unsafe {
             if self.screen.is_none() {
                 let (mut q, dpi) = (RECT::default(), self.dpi() * 96.);
                 GetClientRect(self.hwnd, &mut q)?;
                 let s = self.d2d.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: if std::env::var("SOFT").is_ok() { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT }, dpiX: dpi, dpiY: dpi, ..Default::default() },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY },
+                    &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
+                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
                 self.t = RefCell::new(Some(s.cast()?));
@@ -102,9 +106,7 @@ impl Gfx {
     }
     /// False when the graphics device was lost: draw again.
     pub fn end(&mut self) -> bool {
-        let t0 = std::time::Instant::now();
         let ok = unsafe { self.t().EndDraw(None, None) }.is_ok();
-        self.spent += t0.elapsed().as_secs_f64();
         let f = self.frame;
         self.art.borrow_mut().retain(|_, a| a.1 + 40 > f);
         self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);
@@ -220,11 +222,13 @@ impl Gfx {
     }
 
     // ---------- pictures ----------
-    fn cached(&self, key: String, w: f32, h: f32, make: impl FnOnce(&ID2D1RenderTarget) -> Result<()>) -> Option<ID2D1Bitmap> {
+    fn cached(&self, key: String, w: f32, h: f32, solid: bool, make: impl FnOnce(&ID2D1RenderTarget) -> Result<()>) -> Option<ID2D1Bitmap> {
         if let Some(a) = self.art.borrow_mut().get_mut(&key) { a.1 = self.frame; return Some(a.0.clone()); }
         let b = unsafe {
             let size = D2D_SIZE_F { width: w, height: h };
-            let t = self.t().CreateCompatibleRenderTarget(Some(&size), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+            // without transparency, text keeps the same smoothing as on the window
+            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
+            let t = self.t().CreateCompatibleRenderTarget(Some(&size), None, solid.then_some(&format as *const _), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
             t.BeginDraw();
             t.Clear(None);
             let made = make(&t.cast().ok()?);
@@ -239,14 +243,16 @@ impl Gfx {
 
     /// Draws once into a bitmap and shows that from then on, for things that are slow to draw such as round corners over a picture.
     /// `key` must name all that changes the look, besides the box.
-    pub fn baked(&self, key: &str, q: R, f: impl FnOnce(R)) {
+    /// `back`: the plain colour behind it, None when it is seen through.
+    pub fn baked(&self, key: &str, q: R, back: Option<Color>, f: impl FnOnce(R)) {
         // whole pixels of the screen, so that the copy stays sharp
         let k = self.dpi();
         let (x, y) = ((q.x * k + 0.01).floor() / k, (q.y * k + 0.01).floor() / k);
         let b = r(x, y, ((q.x + q.w - x) * k - 0.01).ceil() / k, ((q.y + q.h - y) * k - 0.01).ceil() / k);
         let own = r(q.x - x, q.y - y, q.w, q.h);
-        let made = self.cached(format!("{key}|{:.2}|{:.2}|{:.2}|{:.2}", own.x, own.y, q.w, q.h), b.w, b.h, |t| {
+        let made = self.cached(format!("{key}|{:.2}|{:.2}|{:.2}|{:.2}", own.x, own.y, q.w, q.h), b.w, b.h, back.is_some(), |t| {
             let screen = self.t.replace(Some(t.clone()));
+            if let Some(c) = back { self.fill(r(0., 0., b.w, b.h), c); }
             f(own);
             self.t.replace(screen);
             Ok(())
@@ -254,17 +260,20 @@ impl Gfx {
         if let Some(m) = made { self.put(&m, b); }
     }
 
+    /// Forgets the copies whose name starts with `key`.
+    pub fn unbake(&self, key: &str) { self.art.borrow_mut().retain(|k, _| !k.starts_with(key)); }
+
     /// An illustrated cover: a plain colour, a repeated tile as high as the box and the drawing in the middle.
     pub fn art_cover(&self, name: &str, drawing: &str, tile: &str, back: Color, q: R) {
         self.fill(q, back);
         self.clip(q);
-        if let Some(b) = self.cached(format!("tile:{name}:{}", q.h), q.h, q.h, |t| self.fit(t, tile, q.h)) {
+        if let Some(b) = self.cached(format!("tile:{name}:{}", q.h), q.h, q.h, false, |t| self.fit(t, tile, q.h)) {
             let mut x = q.x + (q.w - q.h) / 2.;
             while x > q.x { x -= q.h; }
             while x < q.x + q.w { self.put(&b, r(x, q.y, q.h, q.h)); x += q.h; }
         }
         let h = q.h * 0.88;
-        if let Some(b) = self.cached(format!("art:{name}:{h}"), h * 2., h, |t| self.fit(t, drawing, h)) { self.put(&b, r(q.x + q.w / 2. - h, q.y + q.h * 0.06, h * 2., h)); }
+        if let Some(b) = self.cached(format!("art:{name}:{h}"), h * 2., h, false, |t| self.fit(t, drawing, h)) { self.put(&b, r(q.x + q.w / 2. - h, q.y + q.h * 0.06, h * 2., h)); }
         self.unclip();
     }
     fn fit(&self, t: &ID2D1RenderTarget, svg: &str, h: f32) -> Result<()> {
@@ -275,7 +284,7 @@ impl Gfx {
     }
     /// A repeated paper pattern, `shift` is how far the page is scrolled.
     pub fn tiles(&self, name: &str, svg: &str, (w, h): (f32, f32), q: R, shift: f32) {
-        let Some(b) = self.cached(format!("pattern:{name}"), w, h, |t| self.fit(t, svg, h)) else { return };
+        let Some(b) = self.cached(format!("pattern:{name}"), w, h, false, |t| self.fit(t, svg, h)) else { return };
         self.clip(q);
         let mut y = q.y - shift.rem_euclid(h);
         while y < q.y + q.h { let mut x = q.x; while x < q.x + q.w { self.put(&b, r(x, y, w, h)); x += w; } y += h; }

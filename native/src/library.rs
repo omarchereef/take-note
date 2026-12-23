@@ -38,9 +38,10 @@ impl App {
     pub fn paint_library(&self, area: R) {
         let z = self.sizes();
         let side = self.at(area, 0., 0., z.side, area.h);
-        self.paint_side(side, z.side < 100.);
+        if !self.alone.get() { self.paint_side(side, z.side < 100.); }
         let main = self.at(area, z.side, 0., area.w - z.side, area.h);
-        let top = self.paint_head(main, &z);
+        // the part that scrolls is painted alone when only that changed
+        let top = if self.alone.get() { self.page.get().y - main.y } else { self.paint_head(main, &z) };
         self.paint_list(r(main.x, main.y + top, main.w, main.h - top), &z);
     }
 
@@ -200,12 +201,15 @@ impl App {
         let mut h = self.flow(r(q.x, q.y, w, q.h), z, grid, false);
         if h > q.h { w -= 12.; h = self.flow(r(q.x, q.y, w, q.h), z, grid, false); }
         self.content_h.set(h); self.view_h.set(q.h);
+        let outside = self.motion.busy.take();
+        self.page.set(q);
         self.g.clip(q);
         self.clip.set(q);
         self.flow(r(if ar { q.x + q.w - w } else { q.x }, q.y - self.whole(self.scroll.get()), w, q.h), z, grid, true);
         self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
         self.g.unclip();
         self.scrollbar(q, self.scroll.get(), h);
+        self.page_busy.set(self.motion.busy.replace(outside));
     }
 
     /// Places everything in the list. Returns the height of the content.
@@ -309,22 +313,25 @@ impl App {
 
     /// A cover with round corners.
     fn art(&self, art: &str, q: R, radii: [f32; 4]) {
-        self.g.baked(&format!("{art}|{radii:?}"), q, |q| if self.g.clip_round(q, radii).is_ok() { cover(&self.g, &self.store, art, q); self.g.unclip_round(); });
+        self.g.baked(&format!("{art}|{radii:?}"), q, None, |q| if self.g.clip_round(q, radii).is_ok() { cover(&self.g, &self.store, art, q); self.g.unclip_round(); });
     }
     /// The note's colour along the start side of its box.
     fn stripe(&self, name: &str, k: crate::gfx::Color, b: R, radius: f32) {
         let ar = self.ar;
-        self.g.baked(&format!("stripe {name} {ar}"), self.at(b, 0., 0., 4., b.h), |q| if self.g.clip_round(r(if ar { q.x - 36. } else { q.x }, q.y, 40., q.h), [radius; 4]).is_ok() { self.g.fill(q, k); self.g.unclip_round(); });
+        self.g.baked(&format!("stripe {name} {ar}"), self.at(b, 0., 0., 4., b.h), None, |q| if self.g.clip_round(r(if ar { q.x - 36. } else { q.x }, q.y, 40., q.h), [radius; 4]).is_ok() { self.g.fill(q, k); self.g.unclip_round(); });
     }
-    fn frame(&self, b: R, act: Act, back: crate::gfx::Color, radius: f32, lift: bool) -> (R, f32) {
-        let (g, c) = (&self.g, &self.c);
+    /// How far the mouse has brought a card forward, 0 to 1.
+    fn lifted(&self, b: R, act: Act) -> f32 {
         let hot = self.hot(b, act.clone());
-        let k = self.motion.ease(&format!("card {act:?}"), hot as u8 as f32, 120.);
+        self.motion.ease(&format!("card {act:?}"), hot as u8 as f32, 120.)
+    }
+    fn frame(&self, b: R, k: f32, back: crate::gfx::Color, radius: f32, lift: bool) -> R {
+        let (g, c) = (&self.g, &self.c);
         let px = g.dpi();
         let b = if lift { R { y: b.y - (k * px).round() / px, ..b } } else { b };
         if k > 0. { g.shadow(b, radius, 8., 16., fade(c.shadow, k)); }
         g.fill_round(b, radius, back);
-        (b, k)
+        b
     }
     /// The box that selects a card, shown while the mouse is on it.
     fn select_box(&self, b: R, k: f32) {
@@ -336,9 +343,14 @@ impl App {
     }
 
     fn folder_card(&self, b: R, f: &str) {
-        let (g, c, ar) = (&self.g, &self.c, self.ar);
+        let (g, c) = (&self.g, &self.c);
         if !self.visible(b.y - 20., b.h + 40.) { return }
-        let (b, k) = self.frame(b, Act::Nav(Filter::Folder(f.into())), c.card, 8., false);
+        let k = self.lifted(b, Act::Nav(Filter::Folder(f.into())));
+        if k == 0. && self.gliding() { g.baked(&format!("card folder {f}"), b, Some(c.layer), |b| self.folder_card_at(b, f, 0.)) } else { self.folder_card_at(b, f, k) }
+    }
+    fn folder_card_at(&self, b: R, f: &str, k: f32) {
+        let (g, c, ar) = (&self.g, &self.c, self.ar);
+        let b = self.frame(b, k, c.card, 8., false);
         let i = b.inset(1.);
         let art = self.meta(f, "cover");
         let icon = self.meta(f, "icon");
@@ -417,15 +429,21 @@ impl App {
     }
 
     fn note_card(&self, b: R, n: &Value) {
+        let id = s(n, "id");
+        let k = self.lifted(b, Act::Note(id.into()));
+        // while the page glides, a card is drawn once and then only moved
+        if k == 0. && self.gliding() { self.g.baked(&format!("card {id}"), b, Some(self.c.layer), |b| self.note_card_at(b, n, 0.)) } else { self.note_card_at(b, n, k) }
+    }
+    fn note_card_at(&self, b: R, n: &Value, k: f32) {
         let ar = self.ar;
         let (g, paper) = (&self.g, s(n, "paper"));
         let c = if paper.is_empty() { self.c } else { self.c.on_paper(paper) };
         let back = crate::svg::color(paper).unwrap_or(c.card);
-        let (b, k) = self.frame(b, Act::Note(s(n, "id").into()), back, 8., true);
+        let b = self.frame(b, k, back, 8., true);
         let i = b.inset(1.);
         let art = if s(n, "cover").is_empty() { s(n, "thumb") } else { s(n, "cover") };
         let pattern = s(n, "pattern");
-        if !pattern.is_empty() { g.baked(&format!("paper {pattern}"), i, |q| if g.clip_round(q, [7.; 4]).is_ok() { look::pattern(g, pattern, q, 0.); g.unclip_round(); }); }
+        if !pattern.is_empty() { g.baked(&format!("paper {pattern}"), i, None, |q| if g.clip_round(q, [7.; 4]).is_ok() { look::pattern(g, pattern, q, 0.); g.unclip_round(); }); }
         if !art.is_empty() {
             self.art(art, r(i.x, i.y, i.w, 92.), [7., 7., 0., 0.]);
             g.fill(r(i.x, i.y + 91., i.w, 1.), c.stroke);

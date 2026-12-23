@@ -38,6 +38,8 @@ pub struct App {
     hits: RefCell<Vec<(R, Act)>>, hovered: Option<Act>, thumb: Cell<R>, grab: Option<(f32, f32)>,
     pub caret_on: bool, selecting: bool, high: u16, painted: bool,
     pub motion: Motion, glide: Option<Glide>,
+    /// the part of the window that scrolls, whether something moves in it, whether it is painted alone, and whether the rest is out of date
+    pub page: Cell<R>, pub page_busy: Cell<bool>, pub alone: Cell<bool>, stale: Cell<bool>,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -51,7 +53,7 @@ impl App {
             g, store, settings, notes: vec![], trash: vec![], folders: vec![], folder_meta: Value::Null, groups: vec![], collapsed: HashSet::new(), filter: Filter::All, ar, dark, c: if dark { DARK } else { LIGHT },
             tabs: vec![], active: None, scroll: Cell::new(0.), content_h: Cell::new(0.), view_h: Cell::new(0.), clip: Cell::new(r(0., 0., 1e5, 1e5)), mouse: Cell::new((-1., -1.)),
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), grab: None, caret_on: true, selecting: false, high: 0, painted: false,
-            motion: Motion::new(animated()), glide: None,
+            motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
         a.trash = a.store.list_trash();
@@ -60,7 +62,9 @@ impl App {
         a.groups = a.store.groups().as_array().cloned().unwrap_or_default();
         a
     }
-    fn redraw(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
+    fn redraw(&self) { self.stale.set(true); self.redraw_page(); }
+    /// Paints again only what scrolls.
+    fn redraw_page(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
 
     // ---------- helpers for drawing ----------
     /// A box placed from the start side of `a`: the left in English, the right in Arabic.
@@ -122,14 +126,16 @@ impl App {
         let foot = if self.settings["showStatusBar"] == false { 0. } else { STATUS };
         r(0., top, w, (h - top - foot).max(1.))
     }
+    fn stop(&mut self) { if self.glide.take().is_some() { self.g.unbake("card "); } }
+    pub fn gliding(&self) -> bool { self.glide.is_some() }
     fn paint(&mut self) {
+        let fresh = self.g.fresh();
         if self.g.begin().is_err() { return }
-        self.hits.borrow_mut().clear();
-        self.motion.busy.set(false);
+        self.motion.busy.set(false); self.page_busy.set(false);
         if let Some(mut m) = self.glide.take() {
             let next = m.step(self.scroll_now());
             self.set_scroll(next.unwrap_or(m.to));
-            if next.is_some() { self.glide = Some(m); self.motion.busy.set(true); }
+            if next.is_some() { self.glide = Some(m); } else { self.g.unbake("card "); }
         }
         let v = self.view();
         if let Some(i) = self.active {
@@ -141,15 +147,22 @@ impl App {
             self.tabs.swap(i, n);
         }
         let (w, h) = self.g.size();
-        self.g.fill(r(0., 0., w, h), self.c.layer);
+        let alone = !self.stale.replace(false) && !fresh;
+        self.alone.set(alone);
+        let page = self.page.get();
+        if alone { self.hits.borrow_mut().retain(|k| !page.holds(k.0)); self.g.fill(page, self.c.layer); }
+        else { self.hits.borrow_mut().clear(); self.g.fill(r(0., 0., w, h), self.c.layer); }
         self.scroll.set(self.scroll.get().clamp(0., (self.content_h.get() - self.view_h.get()).max(0.)));
-        match self.active { Some(i) => self.paint_note(&self.tabs[i], v), None => if std::env::var("EMPTY").is_err() { self.paint_library(v) } }
-        if std::env::var("PART").is_err() { self.paint_title(w);
-        self.paint_commands(w); }
-        if v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
+        match self.active { Some(i) => { self.page.set(v); self.paint_note(&self.tabs[i], v); self.page_busy.set(self.motion.busy.replace(false)); } None => self.paint_library(v) }
+        if !alone { self.paint_title(w); self.paint_commands(w); }
+        if v.y + v.h < h && !alone { self.paint_status(r(0., h - STATUS, w, STATUS)); }
         if !self.g.end() { self.lost(); return self.redraw(); }
         // one frame for each refresh of the screen, no more
-        if self.motion.busy.get() { unsafe { let _ = DwmFlush(); } self.redraw(); }
+        let around = self.motion.busy.get();
+        if around || self.page_busy.get() || self.gliding() {
+            unsafe { let _ = DwmFlush(); }
+            if around { self.redraw(); } else { self.redraw_page(); }
+        }
         if !self.painted { self.painted = true; unsafe { let _ = SetWindowTextW(self.g.hwnd, w!("TakeNote - ready")); } }
     }
     fn lost(&mut self) { self.g.reset(); for o in &mut self.tabs { o.drop_layouts(); } }
@@ -317,7 +330,7 @@ impl App {
         self.activate(Some(self.tabs.len() - 1));
     }
     fn activate(&mut self, i: Option<usize>) {
-        self.glide = None;
+        self.stop();
         self.active = i;
         self.caret_on = i.is_some();
         unsafe {
@@ -335,7 +348,7 @@ impl App {
             Act::Home => self.activate(None),
             Act::Tab(i) => self.activate(Some(i)),
             Act::Close(i) => { self.tabs.remove(i); let next = self.active.and_then(|a| if a > i { Some(a - 1) } else if a < i { Some(a) } else if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) }); self.activate(next); }
-            Act::Nav(f) => { self.glide = None; self.filter = f; self.scroll.set(0.); }
+            Act::Nav(f) => { self.stop(); self.filter = f; self.scroll.set(0.); }
             Act::Fold(g) => if !self.collapsed.remove(&g) { self.collapsed.insert(g); },
             // kept in memory only: this trial does not write settings
             Act::Show(v) => self.settings["libraryShow"] = v.into(),
@@ -359,13 +372,13 @@ impl App {
         let y = y.clamp(0., self.scroll_max());
         match self.active { Some(i) => self.tabs[i].scroll = y, None => self.scroll.set(y) }
     }
-    fn scroll_to(&mut self, y: f32) { self.glide = None; self.set_scroll(y); self.redraw(); }
+    fn scroll_to(&mut self, y: f32) { self.stop(); self.set_scroll(y); self.redraw(); }
     /// Moves by `dy` smoothly. Steps that follow each other add up.
     fn scroll_by(&mut self, dy: f32) {
         let to = (self.glide.map_or(self.scroll_now(), |g| g.to) + dy).clamp(0., self.scroll_max());
         if self.motion.off { return self.scroll_to(to) }
         match &mut self.glide { Some(g) => g.to = to, None => self.glide = Some(Glide::new(to)) }
-        self.redraw();
+        self.redraw_page();
     }
     fn under(&self, p: (f32, f32)) -> Option<Act> { self.hits.borrow().iter().rev().find(|h| h.0.has(p)).map(|h| h.1.clone()) }
 
@@ -407,7 +420,7 @@ impl App {
     }
     fn reveal(&mut self) {
         let Some(i) = self.active else { return };
-        self.glide = None;
+        self.stop();
         let v = self.view();
         let mut o = self.tabs.remove(i);
         self.arrange_note(&mut o, v);
@@ -546,7 +559,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     _ => {}
                 });
             }
-            WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; a.redraw() }); }
+            WM_TIMER => { with(|a| { a.caret_on = !a.caret_on; a.redraw_page() }); }
             WM_SETFOCUS => { with(|a| if a.active.is_some() { a.activate(a.active) }); }
             WM_KILLFOCUS => { with(|a| { let _ = KillTimer(Some(h), 1); a.caret_on = false; a.redraw() }); }
             WM_DESTROY => PostQuitMessage(0),
@@ -597,9 +610,9 @@ pub fn run() -> Result<()> {
                 let cpu = || { let (mut c, mut e, mut k, mut u) = Default::default(); let _ = GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u); (k.dwLowDateTime as f64 + u.dwLowDateTime as f64) / 1e4 };
                 for (name, step) in [("still", 0.), ("scroll", 7.), ("scroll fast", 60.)] {
                     a.set_scroll(0.); a.paint(); a.paint();
-                    a.g.spent = 0.; let (t, c) = (std::time::Instant::now(), cpu());
-                    for i in 1..=100 { a.set_scroll(i as f32 * step); a.paint(); }
-                    println!("{name}: {:.2} ms a frame, {:.2} ms of CPU, {:.2} in EndDraw", t.elapsed().as_secs_f64() * 10., (cpu() - c) / 100., a.g.spent * 10.);
+                    let (t, c) = (std::time::Instant::now(), cpu());
+                    for _ in 0..100 { if step > 0. { a.glide = Some(Glide::new(a.scroll_now() + step * 12.)); a.stale.set(false); } else { a.stale.set(true); } a.paint(); }
+                    println!("{name}: {:.2} ms a frame, {:.2} ms of CPU", t.elapsed().as_secs_f64() * 10., (cpu() - c) / 100.);
                 }
             });
             return Ok(());

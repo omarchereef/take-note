@@ -429,7 +429,7 @@ html[dir="rtl"] #findbar { right: auto; left: 24px; }
 .n-cover:hover .cover-actions { display: flex; }
 .n-cover .btn { background: rgba(255,255,255,.85); color: #1a1a1a; border-color: transparent; backdrop-filter: blur(8px); }
 .n-head { display: flex; align-items: flex-end; gap: 6px; min-height: 30px; margin-bottom: 4px; }
-.n-icon { font-size: 56px; line-height: 1.1; border: 0; background: transparent; padding: 4px; border-radius: 8px; cursor: pointer; font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; }
+.n-icon { position: relative; z-index: 1; font-size: 56px; line-height: 1.1; border: 0; background: transparent; padding: 4px; border-radius: 8px; cursor: pointer; font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; }
 .n-icon:hover { background: var(--subtle-hover); }
 .n-icon[hidden] { display: none; }
 .editor.has-cover .n-icon:not([hidden]) { margin-top: -52px; }

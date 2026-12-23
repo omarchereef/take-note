@@ -56,12 +56,11 @@ jobs:
         env:
           SHOTS: shots
         run: |
+          # WebView2 ignores its environment variables in elevated apps, like the ones on this machine
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key 'TakeNote.exe' '--remote-debugging-port=9333'
           node tests/e2e.mjs src-tauri/target/release/TakeNote.exe
-          $code = $LASTEXITCODE
-          if ($code) {
-            Get-CimInstance Win32_Process -Filter "Name like 'msedgewebview2%' or Name like 'TakeNote%'" | Select-Object -ExpandProperty CommandLine
-          }
-          exit $code
       - name: Installer and portable zip
         shell: pwsh
         run: |

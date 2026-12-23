@@ -1,4 +1,5 @@
-// Drives the real TakeNote.exe through WebView2's debugging port and checks what only Windows can show.
+// Drives the real TakeNote.exe through WebView2's debugging port (9333, set by policy in release.yml)
+// and checks what only Windows can show.
 //   node tests/e2e.mjs path\to\TakeNote.exe
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,7 +23,7 @@ fs.writeFileSync(path.join(appdata, 'settings.json'), JSON.stringify({ notesDir:
 const arg = path.join(home, 'arg.txt'), dropped = path.join(home, 'dropped مسقط.txt'), second = path.join(home, 'second.txt');
 fs.writeFileSync(arg, 'from the command line'); fs.writeFileSync(dropped, 'dropped file'); fs.writeFileSync(second, 'second start');
 
-const start = (...args) => spawn(exe, args, { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' }, stdio: 'inherit' });
+const start = (...args) => spawn(exe, args, { stdio: 'inherit' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const app = start(arg);
 let exited = false; app.on('exit', () => { exited = true; });

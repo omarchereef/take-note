@@ -13,27 +13,18 @@ jobs:
           key: rust-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
       - working-directory: src-tauri
         run: cargo build --locked --release --features custom-protocol
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - shell: pwsh
         run: |
-          function Shot($n) { Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m=New-Object Drawing.Bitmap $b.Width,$b.Height; $g=[Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0,0,0,0,$m.Size); $m.Save("$pwd\$n.png") }
-          function Try1($n) {
-            "=== $n"
-            $p = Start-Process src-tauri/target/release/TakeNote.exe -PassThru
-            foreach ($t in 5,15,20) { Start-Sleep $t
-              "after +$t : exited=$($p.HasExited) responding=$($p.Responding) title=$($p.MainWindowTitle)"
-              Get-CimInstance Win32_Process -Filter "Name like 'msedgewebview2%'" | % { "$($_.ProcessId) <- $($_.ParentProcessId) " + ([regex]::Matches($_.CommandLine,'--(type|remote-debugging-port|utility-sub-type)=\S+') -join ' ') }
-            }
-            try { (Invoke-WebRequest http://127.0.0.1:9333/json -TimeoutSec 5).Content } catch { "$_" }
-            Shot $n
-            Get-Content "$env:APPDATA\TakeNote\settings.json"
-            Stop-Process -Name TakeNote -Force -ErrorAction SilentlyContinue; Stop-Process -Name msedgewebview2 -Force -ErrorAction SilentlyContinue; Start-Sleep 3
-          }
-          Try1 plain
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9333'
-          Try1 port
-          $env:WEBVIEW2_USER_DATA_FOLDER="$env:TEMP\wv"
-          Try1 port-dir
-          whoami /groups | findstr /i "level"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: shots, path: "*.png" }
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key 'TakeNote.exe' '--remote-debugging-port=9333'
+          Invoke-WebRequest https://github.com/omarchereef/take-note/releases/download/v1.3.0/TakeNote-1.3.0-Windows-x64-portable.zip -OutFile old.zip
+          Expand-Archive old.zip old
+          $o = (Get-ChildItem old -Recurse -Filter TakeNote.exe).FullName
+          "old size MB: " + ((Get-ChildItem old -Recurse -File | Measure-Object Length -Sum).Sum/1MB)
+          "new size MB: " + ((Get-Item src-tauri/target/release/TakeNote.exe).Length/1MB)
+          Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name
+          (Get-CimInstance Win32_Processor).Name
+          node tests/bench.mjs "electron-1.3.0=$o" "rust-2.0.0=$pwd\src-tauri\target\release\TakeNote.exe"

@@ -136,7 +136,7 @@ makensis -DVERSION=2.0.0 -DBIN=../target/release -DOUT=../TakeNote-Setup.exe ins
 ```
 src/     the app, in Rust: window and drawing (Direct2D, DirectWrite), note editor (per-paragraph bidi),
          library, sketch pad, settings, storage (.tnote files), text files, updater
-assets/  covers, icons and the English and Arabic words of the interface
+assets/  covers, icons and the English and Arabic words of the interface (words.txt)
 fonts/   IBM Plex Sans Arabic
 build/   installer script and icons (.ico for the app, .tnote and .txt files; regenerate with gen-icons.py)
 tests/   checks that install and update the real app on Windows

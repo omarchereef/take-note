@@ -1,0 +1,248 @@
+newGroup	New group	مجموعة جديدة
+groupName	Group name	اسم المجموعة
+moveToGroup	Move to group	نقل إلى مجموعة
+removeFromGroup	Remove from group	إزالة من المجموعة
+noGroup	No group	بدون مجموعة
+deleteGroup	Delete group	حذف المجموعة
+deleteGroupText	The group "{0}" will be removed. Its folders and notes are kept.	سيتم حذف المجموعة "{0}". المجلدات والملاحظات التي فيها تبقى كما هي.
+select	Select	تحديد
+selectedCount	{0} selected	تم تحديد {0}
+clearSelection	Clear selection	إلغاء التحديد
+saveTnote	Save a copy as .tnote…	حفظ نسخة كملف ‎.tnote…
+savedTo	Saved · {0}	تم الحفظ · {0}
+paperColor	Paper color	لون الورقة
+paperDefault	Theme default	حسب السمة
+customColor	Custom color	لون مخصص
+addIcon	Add icon	إضافة أيقونة
+addCover	Add cover	إضافة غلاف
+changeCover	Change cover	تغيير الغلاف
+removeCover	Remove cover	إزالة الغلاف
+removeIcon	Remove icon	إزالة الأيقونة
+uploadImage	Upload an image	رفع صورة
+changeIcon	Change icon	تغيير الأيقونة
+reposition	Reposition	تغيير الموضع
+savePosition	Save position	حفظ الموضع
+dragToReposition	Drag the picture to reposition it	اسحب الصورة لتغيير موضعها
+illustrations	Illustrations	رسومات
+colors	Colors	ألوان
+paperStyle	Paper	الورقة
+paperPattern	Pattern	النقش
+pat_none	No pattern	بدون نقش
+pat_lines	Lined	مسطّر
+pat_grid	Grid	مربعات
+pat_dots	Dots	نقاط
+pat_graph	Graph paper	ورق رسم بياني
+pat_waves	Waves	أمواج
+pat_stars	Stars	نجوم
+pat_hearts	Hearts	قلوب
+pat_leaves	Leaves	أوراق شجر
+pat_doodles	Doodles	خربشات
+pat_confetti	Confetti	قصاصات ملونة
+pat_diagonal	Diagonal	خطوط مائلة
+art_work	Work	العمل
+art_content	Content creation	صناعة المحتوى
+art_games	Games	الألعاب
+art_todo	To-do list	قائمة مهام
+art_ideas	Ideas	أفكار
+art_study	Study	الدراسة
+art_music	Music	موسيقى
+art_film	Film & video	أفلام وفيديو
+art_design	Design	تصميم
+art_code	Code	برمجة
+art_travel	Travel	سفر
+art_calm	Nature	طبيعة
+art_night	Night	ليل
+art_food	Food	طعام
+art_finance	Money	مال
+blocks	Blocks	العناصر
+blkText	Text	نص
+blkH1	Heading 1	عنوان 1
+blkH2	Heading 2	عنوان 2
+blkH3	Heading 3	عنوان 3
+blkTable	Table	جدول
+blkQuote	Quote	اقتباس
+blkCallout	Callout	ملاحظة بارزة
+blkDivider	Divider	خط فاصل
+blkCode	Code	كود
+rowAbove	Insert row above	إدراج صف فوق
+rowBelow	Insert row below	إدراج صف تحت
+colLeft	Insert column left	إدراج عمود يسارًا
+colRight	Insert column right	إدراج عمود يمينًا
+headerRow	Header row on/off	صف العناوين تشغيل/إيقاف
+delRow	Delete row	حذف الصف
+delCol	Delete column	حذف العمود
+delTable	Delete table	حذف الجدول
+showNotes	Notes	الملاحظات
+showFolders	Folders	المجلدات
+showBoth	Both	الكل
+itemsCount	{0} notes	{0} ملاحظات
+itemsCount1	1 note	ملاحظة واحدة
+notesHidden	{0} notes are hidden because only folders are shown.	{0} ملاحظات مخفية لأن العرض على المجلدات فقط.
+notes	Notes	الملاحظات
+allNotes	All notes	كل الملاحظات
+pinned	Pinned	المثبتة
+folders	Folders	المجلدات
+trash	Recycle bin	سلة المحذوفات
+others	Others	أخرى
+newNote	New note	ملاحظة جديدة
+newNoteTip	New note (Ctrl+N)	ملاحظة جديدة (Ctrl+N)
+newTextTab	New text file	ملف نصي جديد
+openFile	Open…	فتح…
+save	Save	حفظ
+saveAs	Save as…	حفظ باسم…
+exportTxt	Export as .txt	تصدير كملف ‎.txt
+closeTab	Close tab	إغلاق التبويب
+closeOthers	Close other tabs	إغلاق التبويبات الأخرى
+settings	Settings	الإعدادات
+exit	Exit	خروج
+file	File	ملف
+edit	Edit	تحرير
+view	View	عرض
+undo	Undo	تراجع
+redo	Redo	إعادة
+cut	Cut	قص
+copy	Copy	نسخ
+paste	Paste	لصق
+pastePlain	Paste as plain text	لصق كنص عادي
+selectAll	Select all	تحديد الكل
+find	Find	بحث
+replace	Replace	استبدال
+replaceAll	Replace all	استبدال الكل
+replaceWith	Replace with	استبدال بـ
+timeDate	Time/Date	الوقت/التاريخ
+zoomIn	Zoom in	تكبير
+zoomOut	Zoom out	تصغير
+zoomReset	Restore default zoom	استعادة التكبير الافتراضي
+statusBar	Status bar	شريط الحالة
+wordWrap	Word wrap	التفاف النص
+font	Font	الخط
+weight	Weight	السُمك
+size	Size	الحجم
+bold	Bold (Ctrl+B)	عريض (Ctrl+B)
+italic	Italic (Ctrl+I)	مائل (Ctrl+I)
+underline	Underline (Ctrl+U)	تسطير (Ctrl+U)
+strike	Strikethrough	يتوسطه خط
+textColor	Text color	لون النص
+highlight	Highlight	تظليل
+heading	Heading	عنوان
+bullets	Bulleted list	قائمة نقطية
+numbers	Numbered list	قائمة مرقمة
+checklist	Checklist	قائمة مهام
+dirAuto	Automatic direction (per paragraph)	اتجاه تلقائي (لكل فقرة)
+dirRtl	Right-to-left (Ctrl+Right Shift)	من اليمين لليسار (Ctrl+Shift الأيمن)
+dirLtr	Left-to-right (Ctrl+Left Shift)	من اليسار لليمين (Ctrl+Shift الأيسر)
+insertImage	Insert image	إدراج صورة
+sketch	Sketch pad	لوحة الرسم
+pin	Pin note	تثبيت الملاحظة
+unpin	Unpin note	إلغاء التثبيت
+sort	Sort	ترتيب
+gridView	Grid view	عرض شبكي
+listView	List view	عرض قائمة
+searchNotes	Search notes	ابحث في الملاحظات
+openNotesFolder	Open notes folder	فتح مجلد الملاحظات
+newFolder	New folder	مجلد جديد
+folderName	Folder name	اسم المجلد
+rename	Rename	إعادة تسمية
+delete	Delete	حذف
+moveTo	Move to	نقل إلى
+open	Open	فتح
+duplicate	Duplicate	تكرار
+color	Color	اللون
+noFolder	No folder	بدون مجلد
+restore	Restore	استعادة
+deleteForever	Delete forever	حذف نهائي
+emptyTrash	Empty recycle bin	إفراغ السلة
+showInExplorer	Show in File Explorer	إظهار في مستكشف الملفات
+sortUpdated	Date modified	تاريخ التعديل
+sortCreated	Date created	تاريخ الإنشاء
+sortTitle	Title	العنوان
+emptyTitle	No notes here yet	لا توجد ملاحظات هنا بعد
+emptyText	Create a note with the button above or press Ctrl+N.	أنشئ ملاحظة بالزر أعلاه أو اضغط Ctrl+N.
+trashEmpty	The recycle bin is empty	سلة المحذوفات فارغة
+noResults	No matching notes	لا توجد نتائج
+untitled	Untitled	بدون عنوان
+titlePh	Title	العنوان
+bodyPh	Start writing, or type / for blocks…	ابدأ الكتابة، أو اكتب / لإدراج عنصر…
+words	words	كلمة
+chars	characters	حرف
+saved	Saved	تم الحفظ
+saving	Saving…	جارٍ الحفظ…
+ln	Ln	سطر
+col	Col	عمود
+edited	Edited	آخر تعديل
+created	Created	أُنشئت
+inFolder	Folder	المجلد
+pen	Pen	قلم
+marker	Highlighter	قلم تظليل
+eraser	Eraser	ممحاة
+clear	Clear	مسح الكل
+bgNone	No background	بدون خلفية
+bgWhite	White	أبيض
+bgGrid	Grid paper	ورق مربعات
+cancel	Cancel	إلغاء
+insert	Insert	إدراج
+ok	OK	موافق
+yes	Yes	نعم
+no	No	لا
+create	Create	إنشاء
+dontSave	Don't save	عدم الحفظ
+unsavedTitle	Save changes?	حفظ التغييرات؟
+unsavedText	Do you want to save the changes to "{0}"?	هل تريد حفظ التغييرات على "{0}"؟
+deleteFolderTitle	Delete folder?	حذف المجلد؟
+deleteFolderText	Notes in "{0}" will be moved to the recycle bin.	سيتم نقل ملاحظات "{0}" إلى سلة المحذوفات.
+emptyTrashTitle	Empty recycle bin?	إفراغ السلة؟
+emptyTrashText	All notes in the recycle bin will be permanently deleted.	سيتم حذف كل الملاحظات في السلة نهائيًا.
+deleteForeverText	This note will be permanently deleted.	سيتم حذف هذه الملاحظة نهائيًا.
+movedToTrash	Moved to recycle bin	نُقلت إلى سلة المحذوفات
+undoAction	Undo	تراجع
+appearance	Appearance	المظهر
+theme	App theme	سمة التطبيق
+themeDesc	Choose how TakeNote looks	اختر شكل TakeNote
+themeSystem	Use system setting	حسب إعداد النظام
+themeLight	Light	فاتح
+themeDark	Dark	داكن
+language	Language	اللغة
+languageDesc	Interface language	لغة الواجهة
+textFormatting	Text formatting	تنسيق النص
+defaultFont	Default font	الخط الافتراضي
+defaultFontDesc	Used for new notes and text files	يُستخدم للملاحظات والملفات النصية الجديدة
+fontPreview	The quick brown fox — الثعلب البني السريع 123	The quick brown fox — الثعلب البني السريع 123
+storage	Storage	التخزين
+notesDir	Notes folder	مجلد الملاحظات
+notesDirDesc	Where your notes are stored as .tnote files	مكان حفظ ملاحظاتك كملفات ‎.tnote
+change	Change	تغيير
+moveNotesTitle	Move existing notes?	نقل الملاحظات الحالية؟
+moveNotesText	Move your current notes and folders to the new location?	هل تريد نقل ملاحظاتك ومجلداتك الحالية إلى المكان الجديد؟
+moveNotes	Move notes	نقل الملاحظات
+behavior	Behavior	السلوك
+restoreSession	Restore open tabs	استعادة التبويبات المفتوحة
+restoreSessionDesc	Reopen your tabs exactly as you left them	إعادة فتح التبويبات كما تركتها تمامًا
+newTabType	New tab opens	التبويب الجديد يفتح
+newTabNote	A new note	ملاحظة جديدة
+newTabText	A plain text file	ملف نصي عادي
+spellcheck	Spell check	التدقيق الإملائي
+spellcheckDesc	Underline misspelled words	وضع خط تحت الكلمات الخاطئة
+wordWrapDesc	Wrap long lines in text files	التفاف الأسطر الطويلة في الملفات النصية
+statusBarDesc	Show word count, line and column	عرض عدد الكلمات والسطر والعمود
+checkUpdates	Check for updates automatically	التحقق من التحديثات تلقائيًا
+about	About	حول
+aboutText	A Windows 11-style notepad with Arabic & RTL support.	مفكرة بأسلوب ويندوز 11 تدعم العربية والكتابة من اليمين لليسار.
+madeBy	Created by Omar Chereef	من تطوير Omar Chereef
+support	Support	الدعم
+github	GitHub repository	مستودع GitHub
+checkNow	Check for updates	التحقق من التحديثات
+upToDate	You have the latest version	لديك أحدث إصدار
+updateAvailable	Update available: v{0}	تحديث متوفر: v{0}
+download	Download	تنزيل
+updateFailed	Could not check for updates	تعذّر التحقق من التحديثات
+fileChanged	Couldn’t open file	تعذّر فتح الملف
+builtInFont	IBM Plex Sans Arabic (built-in)	IBM Plex Sans Arabic (مدمج)
+supportTitle	Support TakeNote	ادعم TakeNote
+supportOnBa9chich	Support on Ba9chich	ادعم على بقشيش
+starOnGithub	Star on GitHub	نجمة على GitHub
+supportText	Thank you for downloading TakeNote! It’s free and open source, made in my spare time so writing in Arabic and English on Windows finally feels right. If it helps you, a small tip helps me keep improving it and building more free tools.	شكرًا لأنك حمّلت TakeNote! التطبيق مجاني ومفتوح المصدر، صنعته في وقت فراغي لتصبح الكتابة بالعربية والإنجليزية على ويندوز مريحة أخيرًا. إذا أفادك، فدعمك البسيط يساعدني على تطويره وصنع أدوات مجانية أخرى.
+supportThanks	Thank you — even a star or sharing it with a friend helps 💜	شكرًا — حتى نجمة أو مشاركة مع صديق تساعد 💜
+updateNow	Update	تحديث
+downloadingUpdate	Downloading update… {0}%	جارٍ تنزيل التحديث… {0}%
+installingUpdate	Installing the update…	جارٍ تثبيت التحديث…
+updateError	Update failed: {0}	فشل التحديث: {0}

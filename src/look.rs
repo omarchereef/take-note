@@ -1,4 +1,4 @@
-//! Colours, words, covers and paper of TakeNote 1.3.0 (its styles.css, i18n.js and util.js).
+//! Colours, words, covers and paper of TakeNote 1.3.0.
 use crate::{gfx::{rgb, rgba, Color, Gfx, R}, store::Store, svg};
 use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
 

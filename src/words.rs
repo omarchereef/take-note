@@ -1,25 +1,7 @@
-//! The words of the web interface, English and Arabic.
-/// Every other word comes from the list of the web interface.
+//! The words of the interface, English and Arabic: one line for each in assets/words.txt, as key, English and Arabic with tabs between.
 pub fn word(key: &str, ar: bool) -> &'static str {
     static ALL: std::sync::OnceLock<std::collections::HashMap<&str, (&str, &str)>> = std::sync::OnceLock::new();
-    let all = ALL.get_or_init(|| {
-        let file: &'static str = include_str!("../assets/i18n.js");
-        let (en, rest) = file.split_once("\n  ar: {").unwrap_or((file, ""));
-        let mut all = std::collections::HashMap::new();
-        for (part, ar) in [(en, false), (rest.split("\n  }").next().unwrap_or(""), true)] {
-            let mut s = part;
-            while let Some(i) = s.find(": ") {
-                let key = s[..i].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-                s = &s[i + 2..];
-                let Some(q) = s.chars().next().filter(|c| matches!(c, '\'' | '"')) else { continue };
-                let Some(end) = s[1..].find(q) else { break };
-                let e = all.entry(key).or_insert(("", ""));
-                if ar { e.1 = &s[1..end + 1] } else { e.0 = &s[1..end + 1] }
-                s = &s[end + 2..];
-            }
-        }
-        all
-    });
+    let all = ALL.get_or_init(|| include_str!("../assets/words.txt").lines().filter_map(|l| { let mut p = l.split('\t'); Some((p.next()?, (p.next()?, p.next()?))) }).collect());
     all.get(key).map_or("", |w| if ar && !w.1.is_empty() { w.1 } else { w.0 })
 }
 

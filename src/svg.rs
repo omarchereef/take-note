@@ -249,7 +249,7 @@ mod tests {
             assert!(d.shapes.len() > 3 && d.w >= 240., "{:?}", f.path());
             for s in &d.shapes { let b = bounds(&s.path); assert!(b.0 > -60. && b.1 > -60. && b.2 < d.w + 60. && b.3 < d.h + 60., "{:?} {b:?}", f.path()); }
         }
-        let icons = std::fs::read_to_string("assets/icons.js").unwrap();
+        let icons = std::fs::read_to_string("assets/icons.svg").unwrap();
         for sym in icons.split("<symbol ").skip(1) {
             let d = parse(&format!("<svg {sym}"));
             for s in &d.shapes { let b = bounds(&s.path); assert!(b.0 >= -0.1 && b.1 >= -0.1 && b.2 <= d.w + 0.1 && b.3 <= d.h + 0.1, "{} {b:?}", &sym[..30]); }

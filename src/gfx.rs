@@ -47,7 +47,7 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
     [f!("arabic", 100), f!("arabic", 200), f!("arabic", 300), f!("arabic", 400), f!("arabic", 500), f!("arabic", 600), f!("arabic", 700),
      f!("latin", 100), f!("latin", 200), f!("latin", 300), f!("latin", 400), f!("latin", 500), f!("latin", 600), f!("latin", 700)]
 };
-const ICONS: &str = include_str!("../assets/icons.js");
+const ICONS: &str = include_str!("../assets/icons.svg");
 
 /// The window's own picture, drawn by the processor (WARP): the driver of a graphics card would take more memory
 /// than all the rest, and only what changed is painted anyway.

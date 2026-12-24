@@ -7,6 +7,7 @@ Per-paragraph RTL / LTR · Notion-style blocks & tables · icons & covers · ima
   <a href="https://github.com/omarchereef/take-note/releases/latest"><img src="https://img.shields.io/github/v/release/omarchereef/take-note?label=download&color=4F5BFF" alt="Latest release"></a>
   <a href="https://github.com/omarchereef/take-note/releases"><img src="https://img.shields.io/github/downloads/omarchereef/take-note/total?color=6E5BFF" alt="Downloads"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2E9BFF" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/written%20in-Rust-dea584" alt="Written in Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
   <a href="https://ba9chich.com/en/omarcherifx33"><img src="https://img.shields.io/badge/support-Ba9chich-e8557a" alt="Support on Ba9chich"></a>
 </p>

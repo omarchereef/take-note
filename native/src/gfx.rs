@@ -5,7 +5,7 @@ use windows::{
     core::{w, Interface, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::{GENERIC_READ, HWND, RECT},
-        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Imaging::*},
+        Graphics::{Direct2D::{Common::*, *}, DirectWrite::*, Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, *}, Imaging::*},
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
     },
@@ -49,11 +49,48 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
 };
 const ICONS: &str = include_str!("../../renderer/icons.js");
 
+/// The window's own picture, drawn by the processor (WARP): the driver of a graphics card would take more memory
+/// than all the rest, and only what changed is painted anyway.
+struct Screen { device: ID2D1Device, dxgi: IDXGIDevice, chain: IDXGISwapChain1, dc: ID2D1DeviceContext }
+impl Screen {
+    fn new(hwnd: HWND, d2d: &ID2D1Factory) -> Result<Screen> {
+        use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*};
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
+            let dxgi: IDXGIDevice = d3d.unwrap().cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let look = DXGI_SWAP_CHAIN_DESC1 {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                // one picture that keeps what is on it, so that a part can be painted anew
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 1, SwapEffect: DXGI_SWAP_EFFECT_SEQUENTIAL, ..Default::default()
+            };
+            let chain = factory.CreateSwapChainForHwnd(&dxgi, hwnd, &look, None, None)?;
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let device = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dxgi)?;
+            let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            Ok(Screen { device, dxgi, chain, dc })
+        }
+    }
+    /// Draws into the picture of the window from now on.
+    fn aim(&self, dpi: f32) -> Result<()> {
+        unsafe {
+            let look = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: dpi, dpiY: dpi, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            let b = self.dc.CreateBitmapFromDxgiSurface(&self.chain.GetBuffer::<IDXGISurface>(0)?, Some(&look))?;
+            self.dc.SetTarget(&b);
+            self.dc.SetDpi(dpi, dpi);
+        }
+        Ok(())
+    }
+}
+
 pub struct Gfx {
     /// a picture is being moved about in its box, so all of it is kept at hand
     pub moving: std::cell::Cell<bool>,
     pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
-    screen: Option<ID2D1HwndRenderTarget>, t: RefCell<Option<ID2D1RenderTarget>>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
+    screen: Option<Screen>,
+    /// the plain way, where the other one is missing
+    simple: Option<ID2D1HwndRenderTarget>, t: RefCell<Option<ID2D1RenderTarget>>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
     system: IDWriteFontCollection, plex: Option<IDWriteFontCollection1>,
     /// the first installed interface font, and the note font (None: the built-in one)
     ui: HSTRING, pub note: Option<HSTRING>, note_arabic: bool,
@@ -79,7 +116,7 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                moving: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
+                moving: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, simple: None, t: Default::default(), brush: None, round, system, plex: None,
                 ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
@@ -93,22 +130,26 @@ impl Gfx {
         (q.right as f32 / self.dpi(), q.bottom as f32 / self.dpi())
     }
     /// Nothing is on the window yet: all must be painted.
-    pub fn fresh(&self) -> bool { self.screen.is_none() }
+    pub fn fresh(&self) -> bool { self.t.borrow().is_none() }
     /// `part`: only a part of the window is painted, which says nothing about what the rest still needs.
     pub fn begin(&mut self, part: bool) -> Result<()> {
         unsafe {
-            if self.screen.is_none() {
-                let (mut q, dpi) = (RECT::default(), self.dpi() * 96.);
-                GetClientRect(self.hwnd, &mut q)?;
-                let s = self.d2d.CreateHwndRenderTarget(
-                    // drawn by the processor: the driver of a graphics card would take more memory than all the rest,
-                    // and only what changed is painted anyway
-                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: if std::env::var_os("TN_GPU").is_some() { D2D1_RENDER_TARGET_TYPE_DEFAULT } else { D2D1_RENDER_TARGET_TYPE_SOFTWARE }, dpiX: dpi, dpiY: dpi, ..Default::default() },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS },
-                )?;
-                self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
-                self.t = RefCell::new(Some(s.cast()?));
-                self.screen = Some(s);
+            if self.fresh() {
+                let dpi = self.dpi() * 96.;
+                let t: ID2D1RenderTarget = match Screen::new(self.hwnd, &self.d2d).and_then(|s| s.aim(dpi).map(|_| s)) {
+                    Ok(s) => { let t = s.dc.cast()?; self.screen = Some(s); t }
+                    Err(_) => {
+                        let mut q = RECT::default();
+                        GetClientRect(self.hwnd, &mut q)?;
+                        let s = self.d2d.CreateHwndRenderTarget(
+                            &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
+                            &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS },
+                        )?;
+                        let t = s.cast()?; self.simple = Some(s); t
+                    }
+                };
+                self.brush = Some(t.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
+                self.t = RefCell::new(Some(t));
             }
             if !part { self.frame += 1; }
             self.t().BeginDraw();
@@ -117,7 +158,7 @@ impl Gfx {
     }
     /// False when the graphics device was lost: draw again.
     pub fn end(&mut self) -> bool {
-        let ok = unsafe { self.t().EndDraw(None, None) }.is_ok();
+        let ok = unsafe { self.t().EndDraw(None, None) }.is_ok() && self.screen.as_ref().is_none_or(|s| unsafe { s.chain.Present(0, DXGI_PRESENT(0)) }.is_ok());
         let f = self.frame;
         self.art.borrow_mut().retain(|_, a| a.1 + 40 > f);
         self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);
@@ -129,12 +170,19 @@ impl Gfx {
         let f = self.frame;
         self.art.borrow_mut().retain(|_, a| a.1 >= f);
         self.texts.borrow_mut().retain(|_, a| a.2 >= f);
+        if let Some(s) = &self.screen { unsafe { s.device.ClearResources(0); if let Ok(d) = s.dxgi.cast::<IDXGIDevice3>() { d.Trim(); } } }
         // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags
         let what = [1u32, 0];
         unsafe { let _ = windows::Win32::System::Memory::HeapSetInformation(None, windows::Win32::System::Memory::HeapOptimizeResources, Some(what.as_ptr() as _), size_of_val(&what)); }
     }
-    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); }
-    pub fn resize(&mut self, w: u32, h: u32) { if let Some(s) = &self.screen { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } } }
+    pub fn reset(&mut self) { self.brush = None; self.t = Default::default(); self.art.borrow_mut().clear(); self.screen = None; self.simple = None; }
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if let Some(s) = &self.simple { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } }
+        if let Some(s) = &self.screen {
+            unsafe { s.dc.SetTarget(None); }
+            if unsafe { s.chain.ResizeBuffers(1, w.max(1), h.max(1), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) }.and_then(|_| s.aim(self.dpi() * 96.)).is_err() { self.reset(); }
+        }
+    }
     fn t(&self) -> ID2D1RenderTarget { self.t.borrow().clone().unwrap() }
     fn ink(&self, c: Color) -> &ID2D1SolidColorBrush { let b = self.brush.as_ref().unwrap(); unsafe { b.SetColor(&d2c(c)) }; b }
     pub fn brush(&self, c: Color) -> Result<ID2D1SolidColorBrush> { unsafe { self.t().CreateSolidColorBrush(&d2c(c), None) } }

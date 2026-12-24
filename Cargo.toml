@@ -1,8 +1,8 @@
 [package]
-name = "take-note-native"
-version = "0.1.0"
+name = "TakeNote"
+version = "2.0.0"
 edition = "2021"
-description = "TakeNote with a native Rust interface (Direct2D + DirectWrite), no web view"
+description = "Notes for Windows with real Arabic support, drawn with Direct2D and DirectWrite"
 
 [dependencies]
 serde = "1"

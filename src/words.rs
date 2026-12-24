@@ -3,7 +3,7 @@
 pub fn word(key: &str, ar: bool) -> &'static str {
     static ALL: std::sync::OnceLock<std::collections::HashMap<&str, (&str, &str)>> = std::sync::OnceLock::new();
     let all = ALL.get_or_init(|| {
-        let file: &'static str = include_str!("../../renderer/i18n.js");
+        let file: &'static str = include_str!("../assets/i18n.js");
         let (en, rest) = file.split_once("\n  ar: {").unwrap_or((file, ""));
         let mut all = std::collections::HashMap::new();
         for (part, ar) in [(en, false), (rest.split("\n  }").next().unwrap_or(""), true)] {

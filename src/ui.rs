@@ -33,7 +33,7 @@ const SAVE: usize = 2;
 /// timers of the message at the bottom and of the button names
 const TOAST: usize = 3;
 const TIP: usize = 4;
-pub const LOGO: &[u8] = include_bytes!("../../renderer/icon.png");
+pub const LOGO: &[u8] = include_bytes!("../assets/icon.png");
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Filter { All, Pinned, Folder(String), Group(String), Trash }

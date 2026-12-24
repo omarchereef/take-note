@@ -1,10 +1,10 @@
-# Generates the illustration covers in renderer/covers/ (pure Python, no dependencies).
+# Generates the illustration covers in assets/covers/ (pure Python, no dependencies).
 # Each theme = <name>.svg (the drawing, 2:1, shown centred at the cover's height)
 #            + <name>-bg.svg (a seamless decorative tile repeated behind it).
-# Colours / names used by the app live in renderer/util.js (ART_COVERS).
+# Colours / names used by the app live in src/look.rs (ART_COVERS).
 import os, random, math
 
-OUT = os.path.join(os.path.dirname(__file__), '..', 'renderer', 'covers')
+OUT = os.path.join(os.path.dirname(__file__), '..', 'assets', 'covers')
 NAVY, NAVY2, CORAL, CORAL2 = '#1E2A44', '#2E3D63', '#FF6F61', '#FF8A7A'
 BLUE, BLUE2, SKY, YELLOW = '#3B7BF6', '#7FA9FF', '#BFD7FF', '#FFC94D'
 MINT, MINT2, LAV, LAV2, WHITE, PINK = '#2FBF9B', '#8FE3CC', '#8B7CF6', '#C9C0FF', '#FFFFFF', '#FF9EC0'

@@ -47,7 +47,7 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
     [f!("arabic", 100), f!("arabic", 200), f!("arabic", 300), f!("arabic", 400), f!("arabic", 500), f!("arabic", 600), f!("arabic", 700),
      f!("latin", 100), f!("latin", 200), f!("latin", 300), f!("latin", 400), f!("latin", 500), f!("latin", 600), f!("latin", 700)]
 };
-const ICONS: &str = include_str!("../../renderer/icons.js");
+const ICONS: &str = include_str!("../assets/icons.js");
 
 /// The window's own picture, drawn by the processor (WARP): the driver of a graphics card would take more memory
 /// than all the rest, and only what changed is painted anyway.
@@ -57,7 +57,7 @@ impl Screen {
         use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*};
         unsafe {
             let mut d3d = None;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
             let dxgi: IDXGIDevice = d3d.unwrap().cast()?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let look = DXGI_SWAP_CHAIN_DESC1 {

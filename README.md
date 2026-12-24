@@ -87,6 +87,9 @@ Everything saves automatically. Close TakeNote and open it again: **your tabs co
 ### 🔄 Always up to date
 TakeNote checks this repository's releases and shows an **Update** button when a new version is out. One click downloads and installs it, no administrator rights needed. Your notes are kept.
 
+### 🪶 Light on your computer
+Written in Rust and drawn directly by Windows, with no browser inside. The installer is about 1 MB, TakeNote opens almost at once, uses around 20 MB of memory in a normal window, and no processor time while you are not using it.
+
 ### 🎨 Made for Windows 11
 Light and dark themes, a custom title bar with tabs, Fluent icons, file icons for `.tnote`, English and العربية interface.
 
@@ -121,22 +124,22 @@ You can also ⭐ **star this repository**, report bugs, suggest ideas in [Issues
 Requirements: [Rust](https://rustup.rs) and, for the installer, [NSIS](https://nsis.sourceforge.io).
 
 ```bash
-cd src-tauri
-cargo run                                        # run the app
-cargo test                                       # storage, text files and updater tests
-cargo build --release --features custom-protocol # → target/release/TakeNote.exe
-cd ../build
-makensis -DVERSION=2.0.0 -DBIN=../src-tauri/target/release -DOUT=../TakeNote-Setup.exe installer.nsi
+cargo run              # run the app (Windows)
+cargo test             # storage, editing, text files, sketches and updater
+cargo build --release  # → target/release/TakeNote.exe
+cd build
+makensis -DVERSION=2.0.0 -DBIN=../target/release -DOUT=../TakeNote-Setup.exe installer.nsi
 ```
 
-**Releasing:** raise `version` in `src-tauri/Cargo.toml`, run `cargo check` so `Cargo.lock` follows, write the changes in `RELEASE_NOTES.md` and push to `main`. The GitHub Action builds and tests TakeNote on Windows, creates the tag and publishes the installer and the portable zip. Every installed copy of TakeNote then gets an update notification.
+**Releasing:** raise `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, write the changes in `RELEASE_NOTES.md` and push to `main`. The GitHub Action builds and tests TakeNote on Windows, creates the tag and publishes the installer and the portable zip. Every installed copy of TakeNote then gets an update notification.
 
 ```
-src-tauri/  the app, in Rust (Tauri 2): window, storage (.tnote files), text files, updater
-renderer/   the interface: tabs, note editor (per-paragraph bidi), text editor, library, sketch pad, settings
-            bridge.js connects it to the Rust side
-build/      installer script and icons (.ico for the app, .tnote and .txt files; regenerate with gen-icons.py)
-tests/      checks that drive the real app and installer on Windows
+src/     the app, in Rust: window and drawing (Direct2D, DirectWrite), note editor (per-paragraph bidi),
+         library, sketch pad, settings, storage (.tnote files), text files, updater
+assets/  covers, icons and the English and Arabic words of the interface
+fonts/   IBM Plex Sans Arabic
+build/   installer script and icons (.ico for the app, .tnote and .txt files; regenerate with gen-icons.py)
+tests/   checks that install and update the real app on Windows
 ```
 
 ## Credits

@@ -1,6 +1,5 @@
 ; TakeNote installer. Per-user, no administrator rights.
-;   makensis -DVERSION=2.0.0 -DBIN=<folder with TakeNote.exe> -DOUT=<setup.exe> [-DNATIVE] build/installer.nsi
-; NATIVE: the build in native/, which needs no WebView2.
+;   makensis -DVERSION=2.0.0 -DBIN=<folder with TakeNote.exe> -DOUT=<setup.exe> build/installer.nsi
 ;
 ; It uses the same install folder, registry keys and command line as the 1.x installer, so it updates
 ; an existing TakeNote in place: `/S` silent, `--updated` started by the app, `--force-run` start TakeNote at the end.
@@ -24,7 +23,6 @@ ManifestDPIAware true
 !define GUID "d45e23c2-9159-5053-8891-04b7f2d2e587"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${GUID}"
 !define UNINST_EXE "Uninstall TakeNote.exe"
-!define WEBVIEW2_CLIENT "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Name "${APP}"
 OutFile "${OUT}"
@@ -53,11 +51,6 @@ VIAddVersionKey ProductVersion "${VERSION}"
 !insertmacro MUI_LANGUAGE "Arabic"
 !insertmacro MUI_LANGUAGE "French"
 
-!ifndef NATIVE
-LangString NeedWebView ${LANG_ENGLISH} "TakeNote needs Microsoft WebView2, and it could not be installed automatically. Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start TakeNote again."
-LangString NeedWebView ${LANG_ARABIC} "يحتاج TakeNote إلى Microsoft WebView2 ولم يمكن تثبيته تلقائيًا. ثبّته من https://go.microsoft.com/fwlink/p/?LinkId=2124703 ثم شغّل TakeNote من جديد."
-LangString NeedWebView ${LANG_FRENCH} "TakeNote a besoin de Microsoft WebView2, qui n'a pas pu être installé automatiquement. Installez-le depuis https://go.microsoft.com/fwlink/p/?LinkId=2124703 puis relancez TakeNote."
-!endif
 LangString StillOpen ${LANG_ENGLISH} "TakeNote is still open. Close it, then click Retry."
 LangString StillOpen ${LANG_ARABIC} "ما زال TakeNote مفتوحًا. أغلقه ثم اضغط إعادة المحاولة."
 LangString StillOpen ${LANG_FRENCH} "TakeNote est encore ouvert. Fermez-le, puis cliquez sur Réessayer."
@@ -152,30 +145,6 @@ Function StartApp
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${EXE}"'
 FunctionEnd
 
-!ifndef NATIVE
-Function InstallWebView2
-  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\${WEBVIEW2_CLIENT}" "pv"
-  ${If} $0 == ""
-    ReadRegStr $0 HKCU "Software\${WEBVIEW2_CLIENT}" "pv"
-  ${EndIf}
-  ${If} $0 != ""
-  ${AndIf} $0 != "0.0.0.0"
-    Return
-  ${EndIf}
-  DetailPrint "Microsoft WebView2..."
-  InitPluginsDir
-  nsExec::ExecToLog `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile '$PLUGINSDIR\webview2.exe'"`
-  Pop $0
-  StrCpy $0 1
-  ${If} ${FileExists} "$PLUGINSDIR\webview2.exe"
-    ExecWait '"$PLUGINSDIR\webview2.exe" /silent /install' $0
-  ${EndIf}
-  ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "$(NeedWebView)" /SD IDOK
-  ${EndIf}
-FunctionEnd
-!endif
-
 Section
   SetShellVarContext current
   Call CloseApp
@@ -204,10 +173,6 @@ Section
 
   SetOutPath "$INSTDIR"
   File "${BIN}\${EXE}"
-!ifndef NATIVE
-  ; only needed by builds made with the GNU toolchain
-  File /nonfatal "${BIN}\WebView2Loader.dll"
-!endif
   WriteUninstaller "$INSTDIR\${UNINST_EXE}"
 
   ; .tnote belongs to TakeNote; .txt is only offered in "Open with"
@@ -244,10 +209,6 @@ Section
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
   !insertmacro ShortcutAppId "$SMPROGRAMS\${APP}.lnk"
 
-!ifndef NATIVE
-  Call InstallWebView2
-!endif
-
   ${GetParameters} $R0
   ClearErrors
   ${GetOptions} $R0 "--force-run" $R1
@@ -261,7 +222,6 @@ Section Uninstall
   SetShellVarContext current
   Call un.CloseApp
   Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\tnote.ico"
   Delete "$INSTDIR\txt.ico"
   Delete "$INSTDIR\${UNINST_EXE}"

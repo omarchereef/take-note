@@ -1,4 +1,4 @@
-//! TakeNote drawn by Windows itself (Direct2D + DirectWrite) instead of a web view. It works on the same notes folder.
+//! TakeNote drawn by Windows itself (Direct2D + DirectWrite) instead of a web view.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(dead_code)]
 
@@ -9,9 +9,7 @@ mod words;
 mod clean;
 mod sketch;
 mod svg;
-#[path = "../../src-tauri/src/store.rs"]
 mod store;
-#[path = "../../src-tauri/src/files.rs"]
 mod files;
 mod platform { pub fn hide(_: &std::path::Path) {} }
 #[cfg(windows)]

@@ -1,9 +1,9 @@
 //! Gives the program its icon, its version and the look of today's Windows controls in the file dialogs.
 fn main() {
-    println!("cargo:rerun-if-changed=../build/icon.ico");
+    println!("cargo:rerun-if-changed=build/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return }
     let mut r = winresource::WindowsResource::new();
-    r.set_icon("../build/icon.ico")
+    r.set_icon("build/icon.ico")
         .set("ProductName", "TakeNote")
         .set("FileDescription", "TakeNote")
         .set("CompanyName", "Omar Chereef")

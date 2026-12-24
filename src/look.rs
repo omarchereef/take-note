@@ -1,4 +1,4 @@
-//! Colours, words, covers and paper of TakeNote 1.3.0 (renderer/styles.css, i18n.js, util.js).
+//! Colours, words, covers and paper of TakeNote 1.3.0 (its styles.css, i18n.js and util.js).
 use crate::{gfx::{rgb, rgba, Color, Gfx, R}, store::Store, svg};
 use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
 
@@ -81,7 +81,7 @@ pub fn date(ms: f64, with_time: bool, ar: bool) -> String {
     s
 }
 
-macro_rules! art { ($($n:literal $c:literal),*) => { [$(($n, rgb($c), include_str!(concat!("../../renderer/covers/", $n, ".svg")), include_str!(concat!("../../renderer/covers/", $n, "-bg.svg")))),*] } }
+macro_rules! art { ($($n:literal $c:literal),*) => { [$(($n, rgb($c), include_str!(concat!("../assets/covers/", $n, ".svg")), include_str!(concat!("../assets/covers/", $n, "-bg.svg")))),*] } }
 static ART: [(&str, Color, &str, &str); 15] = art!["work" 0xE8EEFB, "content" 0xFFE7EC, "games" 0xE7E4FF, "todo" 0xDDF5EC, "ideas" 0xFFF3D1, "study" 0xE3EEFF, "music" 0xEFE9FF, "film" 0xE9ECF5,
     "design" 0xFFE9E3, "code" 0xE2E8F4, "travel" 0xA9CCFF, "calm" 0xCFE7FF, "night" 0x1E2A44, "food" 0xFFEBD6, "finance" 0xE4F4E8];
 

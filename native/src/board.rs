@@ -78,10 +78,10 @@ impl App {
         let a = match step {
             0 => { b.drawn = true; let c = crate::svg::color(&b.color).unwrap_or([0., 0., 0., 1.]); b.pad.down(b.tool, [c[0], c[1], c[2]], b.size * k, at, hard) }
             1 => b.pad.go(at, hard),
-            _ => { b.pad.up(); b.pad.all() }
+            _ => b.pad.up(),
         };
         b.mark(a);
-        if step == 2 { self.redraw() } else { self.redraw_page() }
+        self.redraw_page();
     }
     pub fn board_size(&mut self, x: f32) {
         let ar = self.ar;
@@ -101,7 +101,7 @@ impl App {
             Act::SkClear => { b.pad.clear(); b.mark(b.pad.all()); }
             Act::SkBack(n) => { b.back = n; b.mark(b.pad.all()); }
             Act::SkPapers => { let now = b.back; self.from = from; let m = ["bgNone", "bgWhite", "bgGrid"].into_iter().enumerate().map(|(i, k)| Item::check(t(k, self.ar), "", now == i as u8, Act::SkBack(i as u8))).collect(); self.menu(m); }
-            Act::SkCancel => { self.board = None; self.g.forget_sheet(); }
+            Act::SkCancel => self.board = None,
             Act::SkInsert => self.keep_board(),
             _ => {}
         }
@@ -109,7 +109,6 @@ impl App {
     }
     fn keep_board(&mut self) {
         let Some(b) = self.board.take() else { return };
-        self.g.forget_sheet();
         let k = self.g.dpi();
         let Some((w, h, px)) = b.pad.picture((16. * k).round() as usize, b.back, 24. * k).filter(|_| b.drawn) else { return };
         let Some(i) = self.active else { return };
@@ -129,17 +128,23 @@ impl App {
         let Some(b) = &self.board else { return };
         let (g, s) = (&self.g, self.board_boxes().2);
         let Ok(()) = g.clip_round(s, [0., 0., 9., 9.]) else { return };
-        // while one draws, only the part around the pen
-        let part = b.fresh.get().filter(|_| !all).map_or(s, |a| { let k = g.dpi(); r(s.x + a.0 as f32 / k - 1., s.y + a.1 as f32 / k - 1., (a.2 - a.0) as f32 / k + 2., (a.3 - a.1) as f32 / k + 2.).and(s) });
-        g.clip(part);
+        let k = g.dpi();
+        // while one draws, only the part around the pen; its edge falls between points of the picture, or it would show as a seam
+        let a = b.fresh.take().filter(|_| !all);
+        let part = a.map_or(s, |a| r(s.x + a.0 as f32 / k, s.y + a.1 as f32 / k, (a.2 - a.0) as f32 / k, (a.3 - a.1) as f32 / k).and(s));
+        g.clip_sharp(part);
         g.fill(s, [1.; 4]);
         match b.back {
             2 => { let line = rgb(0xe6e9ef); let mut x = 0.; while x < s.w { g.fill(r(s.x + x, s.y, 1., s.h), line); x += 24.; } let mut y = 0.; while y < s.h { g.fill(r(s.x, s.y + y, s.w, 1.), line); y += 24.; } }
             // squares of grey stand for nothing
-            0 => for y in ((part.y - s.y) / 10.) as usize..((part.y + part.h - s.y) / 10.) as usize + 1 { for x in ((part.x - s.x) / 10.) as usize..((part.x + part.w - s.x) / 10.) as usize + 1 { if (x + y) % 2 == 1 { let (dx, dy) = (x as f32 * 10., y as f32 * 10.); g.fill(r(s.x + dx, s.y + dy, (s.w - dx).clamp(0., 10.), (s.h - dy).clamp(0., 10.)), rgb(0xf2f2f2)); } } },
+            0 => for y in ((part.y - s.y) / 200.) as usize..((part.y + part.h - s.y) / 200.) as usize + 1 { for x in ((part.x - s.x) / 200.) as usize..((part.x + part.w - s.x) / 200.) as usize + 1 {
+                g.baked("squares", r(s.x + x as f32 * 200., s.y + y as f32 * 200., 200., 200.), Some([1.; 4]), |q| for i in 0..400 { if (i % 20 + i / 20) % 2 == 1 { g.fill(r(q.x + (i % 20) as f32 * 10., q.y + (i / 20) as f32 * 10., 10., 10.), rgb(0xf2f2f2)); } });
+            } },
             _ => {}
         }
-        g.sheet(&b.pad.px, b.pad.w, b.pad.h, b.fresh.take(), s);
+        // one point more on each side, for the points that lie across the edge
+        let a = a.map_or(b.pad.used(), |a| (a.0.saturating_sub(2), a.1.saturating_sub(2), (a.2 + 2).min(b.pad.w), (a.3 + 2).min(b.pad.h)));
+        if a.2 > a.0 && a.3 > a.1 { g.points_at(&b.pad.part(a), a.2 - a.0, a.3 - a.1, s.x + a.0 as f32 / k, s.y + a.1 as f32 / k); }
         g.unclip();
         g.unclip_round();
         self.hot(s, Act::SkDraw);

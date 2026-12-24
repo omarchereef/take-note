@@ -50,8 +50,6 @@ const FONTS: [(&str, u16, &[u8]); 14] = {
 const ICONS: &str = include_str!("../../renderer/icons.js");
 
 pub struct Gfx {
-    /// the picture of the drawing pad
-    pad: RefCell<Option<ID2D1Bitmap>>,
     /// a picture is being moved about in its box, so all of it is kept at hand
     pub moving: std::cell::Cell<bool>,
     pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
@@ -81,7 +79,7 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                pad: Default::default(), moving: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
+                moving: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
                 ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
@@ -105,7 +103,7 @@ impl Gfx {
                 let s = self.d2d.CreateHwndRenderTarget(
                     // drawn by the processor: the driver of a graphics card would take more memory than all the rest,
                     // and only what changed is painted anyway
-                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, dpiX: dpi, dpiY: dpi, ..Default::default() },
+                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: if std::env::var_os("TN_GPU").is_some() { D2D1_RENDER_TARGET_TYPE_DEFAULT } else { D2D1_RENDER_TARGET_TYPE_SOFTWARE }, dpiX: dpi, dpiY: dpi, ..Default::default() },
                     &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
@@ -135,7 +133,7 @@ impl Gfx {
         let what = [1u32, 0];
         unsafe { let _ = windows::Win32::System::Memory::HeapSetInformation(None, windows::Win32::System::Memory::HeapOptimizeResources, Some(what.as_ptr() as _), size_of_val(&what)); }
     }
-    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); self.pad.take(); }
+    pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); }
     pub fn resize(&mut self, w: u32, h: u32) { if let Some(s) = &self.screen { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } } }
     fn t(&self) -> ID2D1RenderTarget { self.t.borrow().clone().unwrap() }
     fn ink(&self, c: Color) -> &ID2D1SolidColorBrush { let b = self.brush.as_ref().unwrap(); unsafe { b.SetColor(&d2c(c)) }; b }
@@ -158,16 +156,28 @@ impl Gfx {
     pub fn circle(&self, x: f32, y: f32, radius: f32, c: Color) { unsafe { self.t().FillEllipse(&D2D1_ELLIPSE { point: v((x, y)), radiusX: radius, radiusY: radius }, self.ink(c)) } }
     /// A soft shadow, close to a CSS box-shadow of this blur.
     pub fn shadow(&self, q: R, radius: f32, dy: f32, blur: f32, c: Color) {
-        let n = blur.max(2.) as i32;
-        for i in 0..n {
+        // steps of two points are too fine to be seen in a wide shadow
+        let n = if blur > 32. { blur / 2. } else { blur.max(2.) } as i32;
+        let rings = || for i in 0..n {
             let g = blur / 2. - (i as f32 + 0.5) * blur / n as f32;
             // outer rings are faint: weights of a triangle add up to the full colour in the middle
             let k = 1. - ((i as f32 + 0.5) / n as f32 * 2. - 1.).abs();
             let mut e = q.inset(-g); e.y += dy;
             self.fill_round(e, (radius + g).max(0.), [c[0], c[1], c[2], c[3] * k * 2. / n as f32]);
+        };
+        if blur < 8. || q.w.min(q.h) < 30. { return rings() }
+        // what lies under the box itself is never seen: only the four sides around it are painted
+        let (all, i) = (R { y: q.y + dy - blur / 2., ..q.inset(-blur / 2.) }.or(q), q.inset(radius * 0.3 + 1.));
+        let (right, bottom) = (all.x + all.w, all.y + all.h);
+        for side in [r(all.x, all.y, all.w, i.y - all.y), r(all.x, i.y + i.h, all.w, bottom - i.y - i.h), r(all.x, i.y, i.x - all.x, i.h), r(i.x + i.w, i.y, right - i.x - i.w, i.h)] {
+            self.clip_sharp(side);
+            rings();
+            self.unclip();
         }
     }
     pub fn clip(&self, q: R) { unsafe { self.t().PushAxisAlignedClip(&q.d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) } }
+    /// The same without a soft edge: a point of the screen is inside or not.
+    pub fn clip_sharp(&self, q: R) { unsafe { self.t().PushAxisAlignedClip(&q.d(), D2D1_ANTIALIAS_MODE_ALIASED) } }
     pub fn unclip(&self) { unsafe { self.t().PopAxisAlignedClip() } }
     /// Clips to a box with rounded corners (top-left, top-right, bottom-right, bottom-left).
     pub fn clip_round(&self, q: R, radii: [f32; 4]) -> Result<()> {
@@ -346,21 +356,12 @@ impl Gfx {
             Some(px)
         }
     }
-    /// Shows the drawing pad in `q`. `fresh`: the part that changed since the last time.
-    pub fn sheet(&self, px: &[u8], w: usize, h: usize, fresh: Option<(usize, usize, usize, usize)>, q: R) {
-        let mut pad = self.pad.borrow_mut();
-        let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
-        unsafe {
-            if pad.as_ref().is_none_or(|b| { let s = b.GetPixelSize(); (s.width, s.height) != (size.width, size.height) }) {
-                let look = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
-                *pad = self.t().CreateBitmap(size, Some(px.as_ptr() as _), w as u32 * 4, &look).ok();
-            } else if let (Some(b), Some((x0, y0, x1, y1))) = (pad.as_ref(), fresh) {
-                let _ = b.CopyFromMemory(Some(&D2D_RECT_U { left: x0 as u32, top: y0 as u32, right: x1 as u32, bottom: y1 as u32 }), px[(y0 * w + x0) * 4..].as_ptr() as _, w as u32 * 4);
-            }
-            if let Some(b) = pad.as_ref() { self.put(b, q); }
-        }
+    /// Shows points (red, green, blue, opacity) with their corner at `x`, `y`.
+    pub fn points_at(&self, px: &[u8], w: usize, h: usize, x: f32, y: f32) {
+        let look = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96. };
+        let k = self.dpi();
+        unsafe { if let Ok(b) = self.t().CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, Some(px.as_ptr() as _), w as u32 * 4, &look) { self.put(&b, r(x, y, w as f32 / k, h as f32 / k)); } }
     }
-    pub fn forget_sheet(&self) { self.pad.take(); }
     pub fn picture_size(&self, file: &Path) -> Option<(f32, f32)> {
         let (mut w, mut h) = (0, 0);
         unsafe { self.open_picture(file).ok()?.GetSize(&mut w, &mut h).ok()?; }

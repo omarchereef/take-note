@@ -267,7 +267,7 @@ impl App {
             self.g.text(&name, Face::Ui, 13., 600, self.c.text, b.inset(12.).high(b), self.own(&name));
         } }
         if !self.g.end() { self.lost(); return self.redraw(); }
-        unsafe { SetTimer(Some(self.g.hwnd), REST, 3000, None); }
+        unsafe { SetTimer(Some(self.g.hwnd), REST, 1200, None); }
         // one frame for each refresh of the screen, no more
         let around = self.motion.busy.get();
         if around || self.page_busy.get() || self.gliding() {
@@ -976,7 +976,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_PAINT => { let mut ps = PAINTSTRUCT::default(); BeginPaint(h, &mut ps); with(|a| a.paint()); let _ = EndPaint(h, &ps); }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_SIZE => { with(|a| { a.g.resize(lp.0 as u32 & 0xffff, lp.0 as u32 >> 16); a.fit_board(); a.redraw() }); }
+            WM_SIZE => { with(|a| { a.fit_board(); a.redraw() }); }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
                 with(|a| a.lost());

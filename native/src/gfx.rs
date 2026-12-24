@@ -68,6 +68,8 @@ impl Screen {
             let chain = factory.CreateSwapChainForHwnd(&dxgi, hwnd, &look, None, None)?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let device = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dxgi)?;
+            // letters and shapes kept ready for the next frame
+            device.SetMaximumTextureMemory(4 << 20);
             let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             Ok(Screen { device, dxgi, chain, dc })
         }
@@ -133,6 +135,7 @@ impl Gfx {
     pub fn fresh(&self) -> bool { self.t.borrow().is_none() }
     /// `part`: only a part of the window is painted, which says nothing about what the rest still needs.
     pub fn begin(&mut self, part: bool) -> Result<()> {
+        if !part { self.fit_window(); }
         unsafe {
             if self.fresh() {
                 let dpi = self.dpi() * 96.;
@@ -160,8 +163,8 @@ impl Gfx {
     pub fn end(&mut self) -> bool {
         let ok = unsafe { self.t().EndDraw(None, None) }.is_ok() && self.screen.as_ref().is_none_or(|s| unsafe { s.chain.Present(0, DXGI_PRESENT(0)) }.is_ok());
         let f = self.frame;
-        self.art.borrow_mut().retain(|_, a| a.1 + 40 > f);
-        self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);
+        self.art.borrow_mut().retain(|_, a| a.1 + 12 > f);
+        self.texts.borrow_mut().retain(|_, a| a.2 + 12 > f);
         if !ok { self.reset(); }
         ok
     }
@@ -176,11 +179,17 @@ impl Gfx {
         unsafe { let _ = windows::Win32::System::Memory::HeapSetInformation(None, windows::Win32::System::Memory::HeapOptimizeResources, Some(what.as_ptr() as _), size_of_val(&what)); }
     }
     pub fn reset(&mut self) { self.brush = None; self.t = Default::default(); self.art.borrow_mut().clear(); self.screen = None; self.simple = None; }
-    pub fn resize(&mut self, w: u32, h: u32) {
-        if let Some(s) = &self.simple { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } }
+    /// The picture grows and shrinks with the window. Looked at before each full frame, as a window that is maximised
+    /// from the inside says so while its own click is still being handled.
+    fn fit_window(&mut self) {
+        let mut q = RECT::default();
+        unsafe { let _ = GetClientRect(self.hwnd, &mut q); }
+        let (w, h) = (q.right.max(1) as u32, q.bottom.max(1) as u32);
+        if let Some(s) = &self.simple { unsafe { let n = s.GetPixelSize(); if (n.width, n.height) != (w, h) { let _ = s.Resize(&D2D_SIZE_U { width: w, height: h }); } } }
         if let Some(s) = &self.screen {
+            if unsafe { s.chain.GetDesc1() }.is_ok_and(|d| (d.Width, d.Height) == (w, h)) { return }
             unsafe { s.dc.SetTarget(None); }
-            if unsafe { s.chain.ResizeBuffers(1, w.max(1), h.max(1), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) }.and_then(|_| s.aim(self.dpi() * 96.)).is_err() { self.reset(); }
+            if unsafe { s.chain.ResizeBuffers(1, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) }.and_then(|_| s.aim(self.dpi() * 96.)).is_err() { self.reset(); }
         }
     }
     fn t(&self) -> ID2D1RenderTarget { self.t.borrow().clone().unwrap() }

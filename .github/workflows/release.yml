@@ -1,87 +1,13 @@
-name: Build & release TakeNote
-
-# Every push is built and tested on Windows.
-# A new version in Cargo.toml pushed to main = a new release (the tag is created automatically).
-on:
-  push:
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
+name: debug
+on: push
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - name: Version
-        id: ver
-        shell: pwsh
+      - run: cargo test --locked -- --ignored
+      - shell: pwsh
         run: |
-          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
-          "version=$v" >> $env:GITHUB_OUTPUT
-          gh release view "v$v" --repo "${{ github.repository }}" *> $null
-          $new = $LASTEXITCODE -ne 0
-          $publish = $new -and ('${{ github.ref }}' -eq 'refs/heads/main')
-          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          Write-Host "v$v, publish: $publish"
-          exit 0
-      - uses: actions/cache/restore@v4
-        id: cache
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-      - name: Unit tests
-        run: cargo test --locked
-      - name: Build
-        run: cargo build --locked --release
-      - uses: actions/cache/save@v4
-        if: steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-      - name: Installer and portable zip
-        shell: pwsh
-        run: |
-          $v = '${{ steps.ver.outputs.version }}'
-          New-Item dist -ItemType Directory -Force | Out-Null
-          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-          if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress }
-          $root = (Get-Location).Path
-          & $nsis /V2 /INPUTCHARSET UTF8 "/DVERSION=$v" "/DBIN=$root\target\release" "/DOUT=$root\dist\TakeNote-Setup-$v-x64.exe" build\installer.nsi
-          if ($LASTEXITCODE) { exit 1 }
-          Compress-Archive target/release/TakeNote.exe "dist/TakeNote-$v-Windows-x64-portable.zip"
-      - name: Try the update from TakeNote 1.3.0
-        shell: pwsh
-        run: ./tests/installer.ps1 -Setup "dist/TakeNote-Setup-${{ steps.ver.outputs.version }}-x64.exe"
-      - name: Fixed file names for the README buttons
-        shell: pwsh
-        run: |
-          $v = '${{ steps.ver.outputs.version }}'
-          Copy-Item "dist/TakeNote-Setup-$v-x64.exe" dist/TakeNote-Setup-x64.exe
-          Copy-Item "dist/TakeNote-$v-Windows-x64-portable.zip" dist/TakeNote-Portable-x64.zip
-          Get-ChildItem dist -File | Select-Object Name, Length
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: TakeNote-windows
-          path: |
-            dist/TakeNote-Setup-*.exe
-            dist/*.zip
-      - name: Publish release
-        if: steps.ver.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: TakeNote v${{ steps.ver.outputs.version }}
-          body_path: RELEASE_NOTES.md
-          files: |
-            dist/TakeNote-Setup-*.exe
-            dist/*.zip
+          Invoke-WebRequest https://github.com/omarchereef/take-note/releases/latest/download/TakeNote-Setup-x64.exe -OutFile new.exe
+          (Get-FileHash new.exe).Hash
+          ./tests/installer.ps1 -Setup new.exe

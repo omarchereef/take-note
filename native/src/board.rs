@@ -101,7 +101,7 @@ impl App {
             Act::SkClear => { b.pad.clear(); b.mark(b.pad.all()); }
             Act::SkBack(n) => { b.back = n; b.mark(b.pad.all()); }
             Act::SkPapers => { let now = b.back; self.from = from; let m = ["bgNone", "bgWhite", "bgGrid"].into_iter().enumerate().map(|(i, k)| Item::check(t(k, self.ar), "", now == i as u8, Act::SkBack(i as u8))).collect(); self.menu(m); }
-            Act::SkCancel => self.board = None,
+            Act::SkCancel => { self.board = None; self.g.forget_sheet(); }
             Act::SkInsert => self.keep_board(),
             _ => {}
         }
@@ -125,18 +125,22 @@ impl App {
         }
     }
     /// Only the sheet, which is all that changes while one draws.
-    pub fn paint_sheet(&self) {
+    pub fn paint_sheet(&self, all: bool) {
         let Some(b) = &self.board else { return };
         let (g, s) = (&self.g, self.board_boxes().2);
         let Ok(()) = g.clip_round(s, [0., 0., 9., 9.]) else { return };
+        // while one draws, only the part around the pen
+        let part = b.fresh.get().filter(|_| !all).map_or(s, |a| { let k = g.dpi(); r(s.x + a.0 as f32 / k - 1., s.y + a.1 as f32 / k - 1., (a.2 - a.0) as f32 / k + 2., (a.3 - a.1) as f32 / k + 2.).and(s) });
+        g.clip(part);
         g.fill(s, [1.; 4]);
         match b.back {
             2 => { let line = rgb(0xe6e9ef); let mut x = 0.; while x < s.w { g.fill(r(s.x + x, s.y, 1., s.h), line); x += 24.; } let mut y = 0.; while y < s.h { g.fill(r(s.x, s.y + y, s.w, 1.), line); y += 24.; } }
             // squares of grey stand for nothing
-            0 => for y in 0..(s.h / 10.) as usize + 1 { for x in 0..(s.w / 10.) as usize + 1 { if (x + y) % 2 == 1 { let (dx, dy) = (x as f32 * 10., y as f32 * 10.); g.fill(r(s.x + dx, s.y + dy, (s.w - dx).clamp(0., 10.), (s.h - dy).clamp(0., 10.)), rgb(0xf2f2f2)); } } },
+            0 => for y in ((part.y - s.y) / 10.) as usize..((part.y + part.h - s.y) / 10.) as usize + 1 { for x in ((part.x - s.x) / 10.) as usize..((part.x + part.w - s.x) / 10.) as usize + 1 { if (x + y) % 2 == 1 { let (dx, dy) = (x as f32 * 10., y as f32 * 10.); g.fill(r(s.x + dx, s.y + dy, (s.w - dx).clamp(0., 10.), (s.h - dy).clamp(0., 10.)), rgb(0xf2f2f2)); } } },
             _ => {}
         }
         g.sheet(&b.pad.px, b.pad.w, b.pad.h, b.fresh.take(), s);
+        g.unclip();
         g.unclip_round();
         self.hot(s, Act::SkDraw);
     }
@@ -196,6 +200,6 @@ impl App {
                 x += iw + 4.;
             }
         }
-        self.paint_sheet();
+        self.paint_sheet(true);
     }
 }

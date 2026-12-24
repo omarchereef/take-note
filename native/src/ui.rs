@@ -80,6 +80,8 @@ pub struct App {
     pub motion: Motion, glide: Option<Glide>,
     /// the part of the window that scrolls, whether something moves in it, whether it is painted alone, and whether the rest is out of date
     pub page: Cell<R>, pub page_busy: Cell<bool>, pub alone: Cell<bool>, stale: Cell<bool>,
+    /// all of the page is out of date, or only a box of it; whether the status bar is too; the box that is painted right now
+    page_due: Cell<bool>, part_due: Cell<Option<R>>, foot_due: Cell<bool>, pub part: Cell<Option<R>>,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -93,7 +95,7 @@ impl App {
             hits: RefCell::default(), hovered: None, thumb: Cell::default(), drag: Drag::None, pressed: None, clicks: (0, 0, (0., 0.)), combo: None, carried: None,
             popup: None, dialog: None, toast: None, tip: None, finding: None, last_find: Field::default(), slash: None, covers: RefCell::default(), from: From::Point(0., 0.), ids: 0, answer: String::new(), job: None,
             focus: Focus::Body, search: Field::default(), spots: RefCell::default(), sel: vec![], last_sel: None, bulk_id: 0, ink: "#e81123", marker: "#fff100", moving_cover: None, board: None, drop_hint: false, pressure: 0.5, speller: None, release: None, installer: None, asked_update: false, in_settings: false, back: None, lib_scroll: 0., session: Value::Null, watcher: Default::default(), caret_on: true, high: 0, painted: false,
-            motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), stale: Cell::new(true),
+            motion: Motion::new(animated()), glide: None, page: Cell::default(), page_busy: Cell::default(), alone: Cell::default(), page_due: Cell::default(), part_due: Cell::default(), foot_due: Cell::default(), part: Cell::default(), stale: Cell::new(true),
         };
         a.notes = a.store.list_notes().unwrap_or_default();
         a.trash = a.store.list_trash();
@@ -104,7 +106,10 @@ impl App {
     }
     pub fn redraw(&self) { self.stale.set(true); self.redraw_page(); }
     /// Paints again only what scrolls.
-    pub fn redraw_page(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
+    pub fn redraw_page(&self) { self.page_due.set(true); self.ask_paint(); }
+    /// Paints again only this box of the page.
+    fn redraw_in(&self, q: R) { self.part_due.set(Some(self.part_due.get().map_or(q, |p| if p.w <= 0. { q } else if q.w <= 0. { p } else { p.or(q) }))); self.ask_paint(); }
+    fn ask_paint(&self) { unsafe { let _ = InvalidateRect(Some(self.g.hwnd), None, false); } }
 
     // ---------- helpers for drawing ----------
     /// A box placed from the start side of `a`: the left in English, the right in Arabic.
@@ -169,13 +174,54 @@ impl App {
     }
     pub fn stop(&mut self) { if self.glide.take().is_some() { self.g.unbake("card "); } }
     pub fn gliding(&self) -> bool { self.glide.is_some() }
+    /// Something lies over the page.
+    fn covered(&self) -> bool { !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some() || self.drop_hint }
+    /// One line of the open note, or the caret. What can be clicked stays where it is.
+    fn paint_part(&mut self, i: usize, p: R, foot: bool) {
+        if self.g.begin(true).is_err() { return }
+        let (v, hits) = (self.view(), self.hits.take());
+        self.part.set(Some(p));
+        self.g.clip(p);
+        self.g.fill(p, self.c.layer);
+        self.paint_note(&self.tabs[i], v);
+        self.g.unclip();
+        self.part.set(None);
+        let (w, h) = self.g.size();
+        if foot && v.y + v.h < h { self.paint_status(r(0., h - STATUS, w, STATUS)); }
+        self.hits.replace(hits);
+        if !self.g.end() { self.lost(); self.redraw(); }
+    }
+    /// The place of the caret in the window.
+    fn caret_box(&self, i: usize) -> R { let (o, v) = (&self.tabs[i], self.view()); let (x, y, h) = o.caret(); r(x - 3., y + v.y - self.whole(o.scroll) - 1., 7., h + 2.).and(v) }
+    /// Typing: when only one line changed and nothing moved, only that line is painted again.
+    fn lightly(&mut self, f: impl FnOnce(&mut App)) {
+        let look = |a: &App| a.active.filter(|_| a.focus == Focus::Body && !a.covered() && a.glide.is_none()).map(|i| {
+            let o = &a.tabs[i];
+            let c = o.doc.caret;
+            (i, c.p, o.doc.anchor == c, o.lines[c.p].area, o.doc.paras.len(), o.scroll, o.content_h, o.failed, o.file.as_ref().map(|f| (f.dirty, f.side)))
+        });
+        let (was, due) = (look(self), (self.stale.get(), self.page_due.get()));
+        f(self);
+        let Some(k) = was.filter(|k| k.2 && look(self).as_ref() == Some(k)) else { return };
+        // a cell or a frame is taller than its line, and gets its border back only as a whole
+        if self.tabs[k.0].doc.paras[k.1].cell.is_some() { return }
+        self.stale.set(due.0); self.page_due.set(due.1);
+        let v = self.view();
+        self.foot_due.set(true);
+        let q = R { y: k.3.y + v.y - self.whole(k.5) - 3., h: k.3.h + 6., ..v };
+        self.redraw_in(q.and(v));
+    }
     fn paint(&mut self) {
         let fresh = self.g.fresh();
-        if self.g.begin().is_err() { return }
+        let part = self.part_due.take();
+        let whole = self.page_due.replace(false) || self.stale.get() || fresh || self.glide.is_some() || self.covered();
+        let foot = self.foot_due.replace(false);
+        if let (Some(p), Some(i), false, true) = (part, self.active, whole, self.board.is_none()) { return self.paint_part(i, p, foot) }
+        if self.g.begin(false).is_err() { return }
         // while one draws, nothing but the sheet changes
         if self.board.is_some() && !fresh && !self.stale.get() && self.popup.is_none() {
             self.hits.borrow_mut().retain(|k| k.1 != Act::SkDraw);
-            self.paint_sheet();
+            self.paint_sheet(false);
             if !self.g.end() { self.lost(); self.redraw(); }
             return;
         }
@@ -196,7 +242,7 @@ impl App {
         }
         let (w, h) = self.g.size();
         // what lies over the page needs all of it painted again
-        let over = !self.covers.borrow().is_empty() || self.popup.is_some() || self.dialog.is_some() || self.board.is_some() || self.toast.is_some() || self.tip.is_some() || self.finding.is_some() || self.slash.is_some() || !self.sel.is_empty() || self.carried.is_some() || self.drop_hint;
+        let over = self.covered();
         let alone = !self.stale.replace(false) && !fresh && !over;
         // the mouse is not over the page where something else is
         let mouse = self.mouse.get();
@@ -221,6 +267,7 @@ impl App {
             self.g.text(&name, Face::Ui, 13., 600, self.c.text, b.inset(12.).high(b), self.own(&name));
         } }
         if !self.g.end() { self.lost(); return self.redraw(); }
+        unsafe { SetTimer(Some(self.g.hwnd), REST, 3000, None); }
         // one frame for each refresh of the screen, no more
         let around = self.motion.busy.get();
         if around || self.page_busy.get() || self.gliding() {
@@ -685,7 +732,10 @@ impl App {
             any = true;
             if o.save(&mut self.store, self.ar).is_err() { ok = false; }
         }
-        if any { self.notes = self.store.list_notes().unwrap_or_default(); self.redraw(); }
+        if any {
+            // the list is read when the library is shown again
+            if self.active.is_none() { self.notes = self.store.list_notes().unwrap_or_default(); self.redraw(); } else if ok && !self.covered() { self.foot_due.set(true); self.redraw_in(R::default()); } else { self.redraw(); }
+        }
         // a file held by another program is free again soon
         if !ok { unsafe { SetTimer(Some(self.g.hwnd), SAVE, 5000, None); } }
         ok
@@ -971,24 +1021,25 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_MBUTTONUP => { with(|a| if let Some((_, Act::Tab(i) | Act::Close(i))) = a.under(xy) { a.run(Act::Close(i)) }); }
             WM_CAPTURECHANGED => { with(|a| { a.drag = Drag::None; if a.carried.take().is_some() { a.redraw(); } }); }
             WM_SETCURSOR if lp.0 as u32 & 0xffff == HTCLIENT => { let c = with(|a| a.cursor()).unwrap_or(IDC_ARROW); if let Ok(c) = LoadCursorW(None, c) { SetCursor(Some(c)); } return LRESULT(1) }
-            WM_KEYDOWN => { with(|a| a.key(VIRTUAL_KEY(wp.0 as u16), (lp.0 >> 16 & 0xff) as u32)); }
+            WM_KEYDOWN => { with(|a| { let (k, code) = (VIRTUAL_KEY(wp.0 as u16), (lp.0 >> 16 & 0xff) as u32); if matches!(k, VK_BACK | VK_DELETE) { a.lightly(|a| a.key(k, code)) } else { a.key(k, code) } }); }
             WM_KEYUP if wp.0 == VK_SHIFT.0 as usize => { with(|a| if let (Some(right), true, true) = (a.combo.take(), held(VK_CONTROL), a.active.is_some()) { a.run(Act::Dir(Some(right))) }); }
             WM_CHAR => {
                 let c = wp.0 as u16;
                 with(|a| match c {
                     0xD800..=0xDBFF => a.high = c,
-                    0xDC00..=0xDFFF => { let s = String::from_utf16_lossy(&[a.high, c]); a.typed(&s) }
-                    c if c >= 32 && c != 127 => a.typed(&String::from_utf16_lossy(&[c])),
+                    0xDC00..=0xDFFF => { let s = String::from_utf16_lossy(&[a.high, c]); a.lightly(|a| a.typed(&s)) }
+                    c if c >= 32 && c != 127 => a.lightly(|a| a.typed(&String::from_utf16_lossy(&[c]))),
                     _ => {}
                 });
             }
             WM_TIMER if wp.0 == SAVE => { with(|a| { a.save_all(); a.save_session(); }); }
             WM_TIMER if wp.0 == TOAST => { with(|a| { let _ = KillTimer(Some(h), TOAST); a.toast = None; a.redraw() }); }
             WM_TIMER if wp.0 == TIP => { with(|a| a.show_tip()); }
+            WM_TIMER if wp.0 == REST => { let _ = KillTimer(Some(h), REST); with(|a| a.g.rest()); }
             WM_TIMER if wp.0 == UPDATES => { SetTimer(Some(h), UPDATES, 6 * 3_600_000, None); with(|a| if a.settings["checkUpdates"] != false { crate::update::check(h) }); }
             crate::update::NEWS => { with(|a| a.news()); }
             crate::spell::SPELLED => { with(|a| a.spelled()); }
-            WM_TIMER => { with(|a| { a.spell(); a.caret_on = !a.caret_on; if a.board.is_some() { return } if matches!(a.focus, Focus::Body | Focus::Title) { a.redraw_page() } else { a.redraw() } }); }
+            WM_TIMER => { with(|a| { a.spell(); a.caret_on = !a.caret_on; if a.board.is_some() { return } if let (Focus::Body, Some(i)) = (a.focus, a.active) { a.redraw_in(a.caret_box(i)) } else if a.focus == Focus::Title { a.redraw_page() } else { a.redraw() } }); }
             JOB => if let Some(job) = with(|a| a.job.take()).flatten() { let got = ask(h, &job); with(|a| a.job_done(job, got)); },
             // other programs may have changed the notes meanwhile
             WM_SETFOCUS => { with(|a| { a.blink(); if a.active.is_none() && a.painted { a.refresh(); } a.redraw() }); }
@@ -1019,6 +1070,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 const UPDATES: usize = 9;
+const REST: usize = 10;
 
 pub fn run() -> Result<()> {
     unsafe {

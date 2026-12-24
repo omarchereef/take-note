@@ -414,6 +414,8 @@ impl App {
             return self.scrollbar(q, o.scroll, o.content_h);
         }
         let (g, ar, note) = (&self.g, self.ar, &o.note);
+        // one line or the caret: the head of the page stays as it is
+        let head = self.part.get().is_none_or(|p| p.y < q.y - self.whole(o.scroll) + self.head(o).3);
         let paper = s(note, "paper");
         let c = self.c.on_paper(paper);
         let (a, x, w) = self.column(q, o.content_h > q.h);
@@ -425,6 +427,7 @@ impl App {
         let (ch, row, ty, _) = self.head(o);
         if ch > 0. && oy + ch > q.y { self.paint_cover(o, r(a.x, oy, a.w, ch)); }
         let col = r(x, oy, w, 0.);
+        if head {
 
         // icon, and the buttons that appear while the mouse is on the page
         let icon = s(note, "icon");
@@ -473,6 +476,7 @@ impl App {
         chip(&mut mx, "folder", if s(note, "folder").is_empty() { t("noFolder", ar) } else { s(note, "folder") });
         if note["pinned"] == true { chip(&mut mx, "pin", t("pinned", ar)); }
 
+        }
         self.paint_text(o, &c, q, oy);
         g.unclip();
         self.clip.set(R { x: 0., y: 0., w: 1e5, h: 1e5 });
@@ -482,7 +486,9 @@ impl App {
     fn paint_cover(&self, o: &Open, b: R) {
         let (g, ar) = (&self.g, self.ar);
         let art = o.text("cover");
+        g.moving.set(self.moving_cover.is_some());
         cover(g, &self.store, self.moving_cover.as_deref().unwrap_or(art), b);
+        g.moving.set(false);
         let moving = self.moving_cover.is_some();
         let hot = self.hot(b, if moving { Act::CoverDrag } else { Act::Held });
         if !hot && !moving { return }
@@ -526,6 +532,8 @@ impl App {
     fn paint_text(&self, o: &Open, c: &Theme, q: R, oy: f32) {
         let g = &self.g;
         let em = o.size;
+        // letters may reach a little out of their line
+        let q = self.part.get().map_or(q, |p| r(p.x, p.y - em / 2., p.w, p.h + em).and(q));
         let (a, z) = o.doc.selection();
         let shift = |b: R| R { y: b.y + oy, ..b };
         if o.file.is_none() && o.doc.paras.len() == 1 && o.doc.paras[0].text.is_empty() {

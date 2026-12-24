@@ -30,6 +30,10 @@ impl R {
     /// As high as `b` and beside it.
     pub fn high(&self, b: R) -> R { R { y: b.y, h: b.h, ..*self } }
     pub fn inset(&self, d: f32) -> R { r(self.x + d, self.y + d, self.w - 2. * d, self.h - 2. * d) }
+    /// The box both have in common.
+    pub fn and(&self, b: R) -> R { let (x, y) = (self.x.max(b.x), self.y.max(b.y)); r(x, y, ((self.x + self.w).min(b.x + b.w) - x).max(0.), ((self.y + self.h).min(b.y + b.h) - y).max(0.)) }
+    /// The box around both.
+    pub fn or(&self, b: R) -> R { let (x, y) = (self.x.min(b.x), self.y.min(b.y)); r(x, y, (self.x + self.w).max(b.x + b.w) - x, (self.y + self.h).max(b.y + b.h) - y) }
     fn d(&self) -> D2D_RECT_F { D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h } }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +52,8 @@ const ICONS: &str = include_str!("../../renderer/icons.js");
 pub struct Gfx {
     /// the picture of the drawing pad
     pad: RefCell<Option<ID2D1Bitmap>>,
+    /// a picture is being moved about in its box, so all of it is kept at hand
+    pub moving: std::cell::Cell<bool>,
     pub hwnd: HWND, d2d: ID2D1Factory, dw: IDWriteFactory, wic: IWICImagingFactory, emoji_face: std::cell::OnceCell<Option<IDWriteFontFace>>,
     screen: Option<ID2D1HwndRenderTarget>, t: RefCell<Option<ID2D1RenderTarget>>, brush: Option<ID2D1SolidColorBrush>, round: ID2D1StrokeStyle,
     system: IDWriteFontCollection, plex: Option<IDWriteFontCollection1>,
@@ -75,7 +81,7 @@ impl Gfx {
             let ui = if has_family(&system, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
             let round = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10., ..Default::default() }, None)?;
             Ok(Gfx {
-                pad: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
+                pad: Default::default(), moving: Default::default(), hwnd, d2d, dw, emoji_face: Default::default(), wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, screen: None, t: Default::default(), brush: None, round, system, plex: None,
                 ui: ui.into(), note: None, note_arabic: false, formats: Default::default(), metrics: Default::default(), icons: Default::default(), art: Default::default(), frame: 0, texts: Default::default(),
             })
         }
@@ -90,20 +96,23 @@ impl Gfx {
     }
     /// Nothing is on the window yet: all must be painted.
     pub fn fresh(&self) -> bool { self.screen.is_none() }
-    pub fn begin(&mut self) -> Result<()> {
+    /// `part`: only a part of the window is painted, which says nothing about what the rest still needs.
+    pub fn begin(&mut self, part: bool) -> Result<()> {
         unsafe {
             if self.screen.is_none() {
                 let (mut q, dpi) = (RECT::default(), self.dpi() * 96.);
                 GetClientRect(self.hwnd, &mut q)?;
                 let s = self.d2d.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() },
+                    // drawn by the processor: the driver of a graphics card would take more memory than all the rest,
+                    // and only what changed is painted anyway
+                    &D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, dpiX: dpi, dpiY: dpi, ..Default::default() },
                     &D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: q.right.max(1) as u32, height: q.bottom.max(1) as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS },
                 )?;
                 self.brush = Some(s.CreateSolidColorBrush(&d2c([0.; 4]), None)?);
                 self.t = RefCell::new(Some(s.cast()?));
                 self.screen = Some(s);
             }
-            self.frame += 1;
+            if !part { self.frame += 1; }
             self.t().BeginDraw();
             Ok(())
         }
@@ -116,6 +125,15 @@ impl Gfx {
         self.texts.borrow_mut().retain(|_, a| a.2 + 40 > f);
         if !ok { self.reset(); }
         ok
+    }
+    /// Nothing happens for a while: forgets what the last frames did not show and gives unused memory back to Windows.
+    pub fn rest(&self) {
+        let f = self.frame;
+        self.art.borrow_mut().retain(|_, a| a.1 >= f);
+        self.texts.borrow_mut().retain(|_, a| a.2 >= f);
+        // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags
+        let what = [1u32, 0];
+        unsafe { let _ = windows::Win32::System::Memory::HeapSetInformation(None, windows::Win32::System::Memory::HeapOptimizeResources, Some(what.as_ptr() as _), size_of_val(&what)); }
     }
     pub fn reset(&mut self) { self.screen = None; self.t = Default::default(); self.brush = None; self.art.borrow_mut().clear(); self.pad.take(); }
     pub fn resize(&mut self, w: u32, h: u32) { if let Some(s) = &self.screen { unsafe { let _ = s.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) }); } } }
@@ -349,13 +367,22 @@ impl Gfx {
         Some((w as f32, h as f32))
     }
     /// Decodes at the size it is shown, so a large photo costs no more memory than its place on screen.
-    fn decode(&self, f: &IWICBitmapSource, w: f32, h: f32) -> Result<ID2D1Bitmap> {
+    /// `cut`: the part of the picture that is needed, once it is `w` x `h`.
+    fn decode(&self, f: &IWICBitmapSource, w: f32, h: f32, cut: Option<R>) -> Result<ID2D1Bitmap> {
         unsafe {
             let (mut nw, mut nh) = (0, 0);
             f.GetSize(&mut nw, &mut nh)?;
             let (w, h) = (((w * self.dpi()).round() as u32).clamp(1, nw), ((h * self.dpi()).round() as u32).clamp(1, nh));
             let s = self.wic.CreateBitmapScaler()?;
             s.Initialize(f, w, h, WICBitmapInterpolationModeFant)?;
+            let mut s: IWICBitmapSource = s.cast()?;
+            if let Some(q) = cut {
+                let k = self.dpi();
+                let (cw, ch) = (((q.w * k).round() as i32).clamp(1, w as i32), ((q.h * k).round() as i32).clamp(1, h as i32));
+                let c = self.wic.CreateBitmapClipper()?;
+                c.Initialize(&s, &WICRect { X: ((q.x * k).round() as i32).clamp(0, w as i32 - cw), Y: ((q.y * k).round() as i32).clamp(0, h as i32 - ch), Width: cw, Height: ch })?;
+                s = c.cast()?;
+            }
             let c = self.wic.CreateFormatConverter()?;
             c.Initialize(&s, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom)?;
             self.t().CreateBitmapFromWicBitmap(&c, None)
@@ -363,14 +390,18 @@ impl Gfx {
     }
     /// Fills the box like `background: x% y% / cover`.
     pub fn picture(&self, file: &Path, q: R, px: f32, py: f32) {
-        let key = format!("{}|{}|{}", file.display(), q.w, q.h);
+        // a strip of a large photo is all that a cover keeps
+        let cut = !self.moving.get();
+        let key = if cut { format!("{}|{}|{}|{px}|{py}", file.display(), q.w, q.h) } else { format!("{}|{}|{}", file.display(), q.w, q.h) };
         let hit = self.art.borrow_mut().get_mut(&key).map(|a| { a.1 = self.frame; a.0.clone() });
         let b = match hit {
             Some(b) => b,
             None => {
                 let Some((nw, nh)) = self.picture_size(file) else { return };
                 let k = (q.w / nw).max(q.h / nh);
-                let Ok(b) = self.open_picture(file).and_then(|f| self.decode(&f.cast()?, nw * k, nh * k)) else { return };
+                let (w, h) = (nw * k, nh * k);
+                let part = (cut && k * self.dpi() <= 1.).then(|| r((w - q.w) * px, (h - q.h) * py, q.w, q.h));
+                let Ok(b) = self.open_picture(file).and_then(|f| self.decode(&f.cast()?, w, h, part)) else { return };
                 self.art.borrow_mut().insert(key, (b.clone(), self.frame));
                 b
             }
@@ -388,7 +419,7 @@ impl Gfx {
             let s = self.wic.CreateStream().ok()?;
             s.InitializeFromMemory(png).ok()?;
             let f = self.wic.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?.GetFrame(0).ok()?;
-            let b = self.decode(&f.cast().ok()?, q.w, q.h).ok()?;
+            let b = self.decode(&f.cast().ok()?, q.w, q.h, None).ok()?;
             self.art.borrow_mut().insert(name.into(), (b.clone(), self.frame));
             Some(b)
         });
